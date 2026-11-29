@@ -25,10 +25,8 @@ jobs:
         include:
           - os: windows-2022
             asset: windows-x64
-            exe: workspace.exe
           - os: ubuntu-22.04
             asset: linux-x64
-            exe: workspace
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -52,10 +50,14 @@ jobs:
           path: archive
       - env:
           ASSET: ${{ matrix.asset }}
-          EXE: ${{ matrix.exe }}
         run: |
           set -euo pipefail
-          if [[ "$ASSET" == linux-* ]]; then chmod +x "archive/$EXE"; fi
+          if [[ "$ASSET" == windows-* ]]; then
+            EXE="PersonalWorkspace-Ver.${GITHUB_REF_NAME#v}.exe"
+          else
+            EXE=workspace
+            chmod +x "archive/$EXE"
+          fi
           cp cli/README.md archive/README.md
           cp LICENSE THIRD-PARTY-NOTICES.md archive/
           sysroot="$(rustc --print sysroot)"

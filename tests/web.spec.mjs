@@ -5,7 +5,8 @@ const { version } = JSON.parse(readFileSync(new URL('../package.json', import.me
 
 test('log in, create a note and render Markdown, math, a table, and Mermaid', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByText('PERSONAL WORKSPACE / ' + version)).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Personal Workspace', exact: true })).toBeVisible();
+  await expect(page.getByText('v' + version, { exact: true })).toBeVisible();
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');
   await page.getByRole('button', { name: 'ログイン', exact: true }).click();
   await expect(page.locator('link[href="/assets/vendor/editor.css"]')).toHaveCount(1);

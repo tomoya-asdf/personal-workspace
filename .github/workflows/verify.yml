@@ -134,11 +134,11 @@ jobs:
           - os: windows-2022
             asset: windows-x64
             target: x86_64-pc-windows-msvc
-            exe: workspace.exe
+            artifact: PersonalWorkspace-Ver.*.exe
           - os: ubuntu-22.04
             asset: linux-x64
             target: x86_64-unknown-linux-gnu
-            exe: workspace
+            artifact: workspace
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -160,20 +160,26 @@ jobs:
         run: cargo test --release --locked --target "$TARGET"
         env:
           TARGET: ${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET"
+      - if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./build-windows.ps1 -Target '${{ matrix.target }}'
+      - if: ${{ runner.os != 'Windows' }}
+        run: cargo build --release --locked --target "$TARGET"
         env:
           TARGET: ${{ matrix.target }}
       - name: Verify CLI version and help
         env:
-          EXE: ./target/${{ matrix.target }}/release/${{ matrix.exe }}
+          TARGET: ${{ matrix.target }}
         run: |
           expected="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          EXE="./target/$TARGET/release/workspace"
+          if [[ "$RUNNER_OS" == Windows ]]; then EXE="./target/$TARGET/release/PersonalWorkspace-Ver.$expected.exe"; fi
           test "$("$EXE" --version)" = "workspace $expected"
           "$EXE" --help
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: workspace-${{ matrix.asset }}
-          path: cli/target/${{ matrix.target }}/release/${{ matrix.exe }}
+          path: cli/target/${{ matrix.target }}/release/${{ matrix.artifact }}
           if-no-files-found: error
 
   rust-compliance:

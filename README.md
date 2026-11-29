@@ -1,4 +1,4 @@
-# Personal Workspace v0.2.1
+# Personal Workspace v0.2.2
 
 予定・タスク・ノート・集中時間をひとつのサーバーで管理する、単一ユーザー向けセルフホストツールです。Webと対話型CLIは同じデータを使います。外部サービスへの登録は不要です。
 
@@ -68,6 +68,7 @@ workspace --url http://127.0.0.1:8080 menu
 | `edit <id>` | 外部エディタでノートを編集 |
 | `timer` / `watch` | タイマー操作 / 通知監視 |
 | `test-notification` | Windows通知・端末ベルの確認 |
+| `update` | GitHub Releasesの更新確認 |
 
 `WORKSPACE_EDITOR` に Vim、Neovim、Emacs、VS Codeの実行ファイルを指定できます。VS Codeでは `WORKSPACE_EDITOR_ARGS=--wait` を設定します。Windows通知は `workspace watch` を起動し続けます。検証用コマンド、ランタイム、編集の復旧手順は [CLI README](cli/README.md) を参照してください。
 

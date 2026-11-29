@@ -27,7 +27,20 @@ async function api(path, method = 'GET', data) { const r = await fetch('/api' + 
     throw e;
 } return result; }
 let version = '';
-function logoutView() { authenticated = false; state = { tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' }; app.innerHTML = `<main class="login"><div class="login-card"><div class="brand-mark">W</div><p class="eyebrow">PERSONAL WORKSPACE${version ? ' / ' + esc(version) : ''}</p><h1>${kioskMode ? '端末を登録' : '自分の時間を、整える。'}</h1><p class="muted">${kioskMode ? '管理画面で発行された12桁の登録コードを入力してください。' : '予定・タスク・ノートをひとつの場所に。'}</p><form id="login-form"><label>${kioskMode ? '登録コード' : 'パスワード'}<input name="credential" ${kioskMode ? 'autocomplete="off" maxlength="12"' : 'type="password" autocomplete="current-password"'} required autofocus></label><button class="primary wide" type="submit">${kioskMode ? '端末登録' : 'ログイン'}</button></form><p class="muted small">${kioskMode ? '<a href="/">管理画面に戻る</a>' : 'セルフホスト / 外部サービス非依存'}</p></div></main>`; }
+function logoutView() {
+    authenticated = false;
+    state = { tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' };
+    app.innerHTML = `<main class="login"><div class="login-card">
+    <header class="login-header"><img class="login-mark" src="/icon.svg" alt="" width="48" height="48"><div>
+      <h1>${kioskMode ? '端末を登録' : 'Personal Workspace'}</h1>${version ? `<small>v${esc(version)}</small>` : ''}
+    </div></header>
+    ${kioskMode ? '<p class="muted">管理画面で発行された12桁の登録コードを入力してください。</p>' : ''}
+    <form id="login-form"><label>${kioskMode ? '登録コード' : 'パスワード'}
+      <input name="credential" ${kioskMode ? 'autocomplete="off" maxlength="12"' : 'type="password" autocomplete="current-password"'} required autofocus>
+    </label><button class="primary wide" type="submit">${kioskMode ? '端末登録' : 'ログイン'}</button></form>
+    ${kioskMode ? '<a class="login-back" href="/">管理画面に戻る</a>' : ''}
+  </div></main>`;
+}
 async function refresh(render = true) { const seq = ++requestSeq; try {
     const s = await api(kioskMode ? '/kiosk/state' : '/state');
     if (seq !== requestSeq)

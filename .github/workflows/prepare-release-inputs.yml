@@ -27,5 +27,6 @@ jobs:
           path: |
             package-lock.json
             cli/Cargo.lock
-            cli/src/main.rs
+            cli/src/*.rs
+            cli/build.rs
           if-no-files-found: error
