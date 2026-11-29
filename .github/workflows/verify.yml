@@ -70,7 +70,6 @@ jobs:
       PGUSER: workspace
       PGDATABASE: workspace
       PGHOST: 127.0.0.1
-      PGPORT: ${{ job.services.postgres.ports[5432] }}
       WORKSPACE_TEST_POSTGRES: '1'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -81,7 +80,10 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: node --test scripts/api.test.mjs
+      - name: Run PostgreSQL API integration tests
+        run: node --test scripts/api.test.mjs
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
 
   compose:
     runs-on: ubuntu-24.04
