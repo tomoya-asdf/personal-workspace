@@ -1,3 +1,6 @@
 [advisories]
 yanked = "deny"
 unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Chrono's maintenance notice is informational. Retain existing recurrence and time-zone behavior in v0.2.1 while planning its replacement." },
+]

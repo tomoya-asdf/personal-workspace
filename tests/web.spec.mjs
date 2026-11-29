@@ -29,6 +29,25 @@ test('log in, create a note and render Markdown, math, a table, and Mermaid', as
   await expect(page.getByText('回帰テスト用ノート').first()).toBeVisible();
 });
 
+test('saves a note edited in the rich editor', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', { name: 'ログイン', exact: true }).click();
+  await expect(page.locator('link[href="/assets/vendor/editor.css"]')).toHaveCount(1);
+  await page.locator('.nav-item').filter({ hasText: 'ノート' }).click();
+  await page.locator('[data-act="new-note"]').first().click();
+  const dialog = page.locator('dialog');
+  await dialog.locator('[name="title"]').fill('リッチ編集テスト');
+  await dialog.locator('[name="content"]').fill('編集前の本文');
+  await dialog.getByRole('button', { name: 'リッチテキスト' }).click();
+  const editor = dialog.locator('#rich-editor [contenteditable="true"]:visible');
+  await expect(editor).toContainText('編集前の本文');
+  await editor.fill('リッチエディタで更新');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('.markdown').getByText('リッチエディタで更新')).toBeVisible();
+});
+
 test('creates a task and opens its calendar placement form from the board', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');

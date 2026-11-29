@@ -7,6 +7,7 @@ COPY vendor ./vendor
 COPY scripts/build-vendor.mjs scripts/npm-notices.mjs ./scripts/
 COPY public/index.html public/style.css public/manifest.webmanifest public/icon.svg ./public/
 COPY LICENSE THIRD-PARTY-NOTICES.md ./
+COPY licenses/toast-ui-editor-3.2.2.txt ./licenses/
 RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune --omit=dev --no-audit --no-fund
 
 FROM node:24.22.3-bookworm-slim

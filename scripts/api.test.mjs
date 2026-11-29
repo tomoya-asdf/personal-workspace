@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -62,7 +63,21 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await req('/notes/'+nid+'/revisions/1','POST',{version:2});let restored=(await req('/state')).j.notes[0];assert.equal(restored.version,3);assert.equal(restored.content,note.content);assert.equal(restored.kiosk,1);
     const raw=Buffer.from('sample file');const upload=await fetchFixture(base+'/api/notes/'+nid+'/attachments?filename='+encodeURIComponent('資料.txt'),{method:'POST',headers:{cookie:admin,'X-Workspace':'1','Content-Type':'application/octet-stream'},body:raw});assert.equal(upload.status,201);const attachment=await upload.json();assert.equal(attachment.mime,'application/octet-stream');assert.equal((await req('/notes/'+nid+'/attachments')).j.length,1);const download=await fetchFixture(base+attachment.url,{headers:{cookie:admin}});assert.equal(download.status,200);assert.match(download.headers.get('content-disposition'),/^attachment/);assert.deepEqual(Buffer.from(await download.arrayBuffer()),raw);assert.equal((await fetchFixture(base+attachment.url,{headers:{cookie:kiosk}})).status,401);
     const invalid=await fetchFixture(base+'/api/notes/'+nid+'/attachments?filename=..%2Ffile',{method:'POST',headers:{cookie:admin,'X-Workspace':'1'},body:raw});assert.equal(invalid.status,400);
-    const oversize=await fetchFixture(base+'/api/notes/'+nid+'/attachments?filename=large',{method:'POST',headers:{cookie:admin,'X-Workspace':'1'},body:Buffer.alloc(10*1024*1024+1)});assert.equal(oversize.status,413);
+    // Verify that the server rejects the declared size before the client uploads it.
+    const oversize=await new Promise((resolve,reject)=>{
+      const upload=httpRequest(base+'/api/notes/'+nid+'/attachments?filename=large',{
+        method:'POST',
+        headers:{cookie:admin,'X-Workspace':'1','Content-Length':10*1024*1024+1},
+      },response=>{
+        response.once('error',reject);
+        response.once('end',()=>resolve(response.statusCode));
+        response.resume();
+      });
+      upload.once('error',reject);
+      upload.setTimeout(5000,()=>upload.destroy(new Error('Attachment size check timed out')));
+      upload.end();
+    });
+    assert.equal(oversize,413);
     await req('/events/'+eid,'PUT',{...event,repeat_rule:'weekly',repeat_until:'2026-12-31'});await req('/events/'+eid,'PUT',{...event,repeat_rule:'daily',repeat_until:'2026-11-28'},admin,400);
     const watch=(await req('/watch')).j;assert.equal(watch.events.find(e=>e.id===eid).repeat_rule,'weekly');assert.equal(watch.notes,undefined);await req('/watch','GET',undefined,kiosk,401);
     const ex=(await req('/export')).j;assert.equal(ex.events.length,2);assert.equal(ex.timer_sessions[0].task_id,tid);await stop();if(!postgres){currentPath=join(dir,'restored.db');const source=new DatabaseSync(sqlitePath,{readOnly:true});try{await backup(source,currentPath);}finally{source.close();}}await start();const persisted=(await req('/state')).j;assert.equal(persisted.notes[0].version,3);assert.equal(persisted.events.find(e=>e.id===eid).repeat_rule,'weekly');assert.equal((await req('/notes/'+nid+'/attachments')).j[0].id,attachment.id);assert.equal((await req('/notes/'+nid+'/revisions')).j.length,2);assert.equal(persisted.tasks[0].status,'doing');assert.equal(persisted.history.find(h=>h.id===timer.id).status,'stopped');await req('/tasks/'+tid,'DELETE');const after=(await req('/state')).j;assert.equal(after.events.find(e=>e.id===eid).task_id,null);assert.equal(after.history.find(h=>h.id===timer.id).task_title,'テスト作業');await req('/events/'+privateId,'DELETE');await req('/notes/'+nid,'DELETE');assert.equal((await fetchFixture(base+attachment.url,{headers:{cookie:admin}})).status,404);await req('/logout','POST',{});await req('/state','GET',undefined,admin,401);

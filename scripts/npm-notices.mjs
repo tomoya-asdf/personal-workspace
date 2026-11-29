@@ -4,7 +4,7 @@ import { join } from 'node:path';
 const output = process.argv[2];
 if (!output) throw new Error('Usage: node scripts/npm-notices.mjs OUTPUT_DIRECTORY');
 const { packages } = JSON.parse(await readFile('package-lock.json', 'utf8'));
-const accepted = new Set(['MIT', 'ISC', 'Apache-2.0', '0BSD', 'BSD-2-Clause', 'BSD-3-Clause', 'CC0-1.0', 'OFL-1.1', 'Unlicense']);
+const accepted = new Set(['MIT', 'ISC', 'Apache-2.0', '0BSD', 'BSD-2-Clause', 'BSD-3-Clause', 'CC0-1.0', 'OFL-1.1', 'Python-2.0', 'Unlicense']);
 const choices = new Map([
   ['(MPL-2.0 OR Apache-2.0)', 'Apache-2.0'],
   ['(Apache-2.0 OR MPL-2.0)', 'Apache-2.0'],
@@ -13,6 +13,7 @@ const choices = new Map([
 ]);
 const normalize = (license) => license.startsWith('(') || !license.includes(' OR ') ? license : '(' + license + ')';
 const noticeName = /^(LICEN[CS]E|NOTICE|COPYRIGHT|COPYING|OFL|AUTHORS)(?:[._-].*|$)/i;
+const hasMitText = (text) => /copyright.*?permission is hereby granted.*?the software is provided.*?other dealings in the software/i.test(text.replace(/\s+/g, ' '));
 
 async function documents(dir, relative = '') {
   const found = [];
@@ -36,7 +37,12 @@ for (const [path, info] of Object.entries(packages).sort(([a], [b]) => a.localeC
     throw error;
   });
   const declared = pkg?.license || info.license || '';
-  const selected = choices.get(normalize(declared)) ?? declared;
+  let selected = choices.get(normalize(declared)) ?? declared;
+  // khroma 2.1.0 omits the SPDX field but ships its MIT license in a lowercase file.
+  if (!declared && pkg?.name === 'khroma' && pkg.version === '2.1.0') {
+    const license = await readFile(join(path, 'license'), 'utf8');
+    if (hasMitText(license)) selected = 'MIT';
+  }
   const scope = info.dev ? 'development' : 'runtime';
   const id = path.replaceAll('node_modules/', '').replaceAll('/', '__');
   index.push({ path, name: pkg?.name || path.split('node_modules/').at(-1), version: info.version, scope, declared: declared || null, selected: accepted.has(selected) ? selected : null, installed: Boolean(pkg) });
@@ -47,13 +53,20 @@ for (const [path, info] of Object.entries(packages).sort(([a], [b]) => a.localeC
   }
   const docs = await documents(path);
   let hasLicense = docs.some((doc) => /^(?:.*[\\/])?(?:LICEN[CS]E|COPYING|OFL)(?:[._-].*|$)/i.test(doc));
+  if (!hasLicense && selected === 'MIT' && pkg.name === '@toast-ui/editor' && pkg.version === '3.2.2') {
+    const upstream = new URL('../licenses/toast-ui-editor-3.2.2.txt', import.meta.url);
+    const dest = join(output, id);
+    await mkdir(dest, { recursive: true });
+    await cp(upstream, join(dest, 'LICENSE'));
+    hasLicense = true;
+  }
   if (!hasLicense && selected === 'MIT') {
     // Some node-postgres subpackages publish the complete MIT text in their README.
     const readme = await readFile(join(path, 'README.md'), 'utf8').catch((error) => {
       if (error.code === 'ENOENT') return '';
       throw error;
     });
-    hasLicense = /copyright[^]+?permission is hereby granted[^]+?the software is provided[^]+?other dealings in\s+the software/i.test(readme);
+    hasLicense = hasMitText(readme);
     if (hasLicense) docs.push('README.md');
   }
   if (!hasLicense) {
