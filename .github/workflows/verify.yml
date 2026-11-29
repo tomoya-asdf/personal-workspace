@@ -1,0 +1,185 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Reject tracked build outputs and local data
+        run: |
+          tracked="$(git ls-files -ci --exclude-standard)"
+          if [[ -n "$tracked" ]]; then
+            printf "%s\n" "$tracked"
+            exit 1
+          fi
+      - run: npm ci --no-audit --no-fund
+      - run: npm run check:version
+      - run: npm run typecheck
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm run build
+      - run: git diff --exit-code -- public/assets
+      - run: npm test
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - run: npm audit --audit-level=moderate
+      - run: node scripts/npm-notices.mjs dist/licenses/npm
+      - run: npm sbom --sbom-format=cyclonedx > dist/npm.cdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: web-compliance
+          path: dist/
+          if-no-files-found: error
+
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: workspace
+          POSTGRES_DB: workspace
+          POSTGRES_PASSWORD: ci-db-fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U workspace -d workspace"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      PGPASSWORD: ci-db-fixture
+      PGUSER: workspace
+      PGDATABASE: workspace
+      PGHOST: 127.0.0.1
+      PGPORT: ${{ job.services.postgres.ports[5432] }}
+      WORKSPACE_TEST_POSTGRES: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: node --test scripts/api.test.mjs
+
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      APP_PASSWORD: ci-app-fixture
+      POSTGRES_PASSWORD: ci-db-fixture
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: docker compose up --build --wait --wait-timeout 180
+      - run: curl --fail --silent http://127.0.0.1:8080/health
+      - name: Validate PostgreSQL dump and restore
+        run: |
+          set -euo pipefail
+          docker compose exec -T db pg_dump -U workspace -Fc workspace > "$RUNNER_TEMP/test.dump"
+          docker compose exec -T db createdb -U workspace restored_fixture
+          docker compose exec -T db pg_restore -U workspace -d restored_fixture --exit-on-error < "$RUNNER_TEMP/test.dump"
+          docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM note_revisions'
+      - if: failure()
+        run: docker compose logs --tail=50
+      - if: always()
+        run: docker compose down
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            exe: workspace.exe
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            exe: workspace
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: cli
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo check --locked --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: cargo clippy --locked --all-targets --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: cargo test --locked --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Verify CLI version and help
+        env:
+          EXE: ./target/${{ matrix.target }}/release/${{ matrix.exe }}
+        run: |
+          expected="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          test "$("$EXE" --version)" = "workspace $expected"
+          "$EXE" --help
+
+  rust-compliance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-deny --version 0.19.8 --locked
+      - run: cargo install cargo-about --version 0.8.4 --locked
+      - run: cargo deny --locked check advisories
+      - run: cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/cargo-metadata.json"
+      - run: |
+          mkdir -p ../dist/licenses
+          cargo about generate about.hbs --fail -o ../dist/licenses/rust.html
+          test -s ../dist/licenses/rust.html
+          git diff --exit-code -- Cargo.lock
+      - name: Collect Rust toolchain copyright and licenses
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' ../rust-toolchain.toml)"
+          for file in COPYRIGHT LICENSE-APACHE LICENSE-MIT; do
+            curl --fail --silent --show-error --retry 2 \
+              "https://raw.githubusercontent.com/rust-lang/rust/$version/$file" \
+              -o "../dist/licenses/rust-toolchain-$file"
+            test -s "../dist/licenses/rust-toolchain-$file"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cli-notices
+          path: dist/licenses/
+          if-no-files-found: error

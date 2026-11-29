@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: セキュリティの報告
+    url: https://github.com/tomoya-asdf/personal-workspace/security
+    about: 非公開で報告してください。

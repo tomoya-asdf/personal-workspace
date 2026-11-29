@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Workspace CLI third-party licenses</title>
+<h1>Workspace CLI third-party licenses</h1>
+{{#each licenses}}
+<section>
+<h2>{{name}} ({{id}})</h2>
+<ul>
+{{#each used_by}}
+<li>{{crate.name}} {{crate.version}}</li>
+{{/each}}
+</ul>
+<pre style="white-space: pre-wrap">{{text}}</pre>
+</section>
+{{/each}}
+</html>

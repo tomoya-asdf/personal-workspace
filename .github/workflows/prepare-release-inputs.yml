@@ -1,0 +1,31 @@
+name: Generate release preparation files
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+      - run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - run: cargo generate-lockfile --manifest-path cli/Cargo.toml
+      - run: cargo fmt --all --manifest-path cli/Cargo.toml
+      - run: npm run check:version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-preparation-files
+          path: |
+            package-lock.json
+            cli/Cargo.lock
+            cli/src/main.rs
+          if-no-files-found: error

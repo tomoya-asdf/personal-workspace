@@ -1,0 +1,22 @@
+# Only files used by the app image enter the build context.
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!tsconfig.json
+!LICENSE
+!THIRD-PARTY-NOTICES.md
+!src/
+!src/*.ts
+!src/client/
+!src/client/*.ts
+!vendor/
+!vendor/editor.mjs
+!scripts/
+!scripts/build-vendor.mjs
+!scripts/npm-notices.mjs
+!public/
+!public/index.html
+!public/style.css
+!public/manifest.webmanifest
+!public/icon.svg

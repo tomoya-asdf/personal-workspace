@@ -1,0 +1,36 @@
+{
+  "name": "personal-workspace",
+  "version": "0.2.1",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:base && node scripts/build-vendor.mjs",
+    "start": "node --experimental-strip-types src/server.ts",
+    "test": "node --experimental-strip-types --test scripts/*.test.mjs",
+    "build:base": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json",
+    "lint": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p tsconfig.server.json --noUnusedLocals --noUnusedParameters && node scripts/check-source.mjs --lint",
+    "format:check": "node scripts/check-source.mjs",
+    "check:version": "node scripts/check-version.mjs",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "pg": "8.16.3",
+    "@toast-ui/editor": "3.2.2",
+    "markdown-it": "^14.1.0",
+    "katex": "^0.18.2",
+    "mermaid": "^11.12.0",
+    "dompurify": "^3.4.18"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.57.0",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "typescript": "5.9.3",
+    "esbuild": "^0.25.0"
+  },
+  "engines": {
+    "node": "^22.13.0 || ^24.0.0"
+  }
+}

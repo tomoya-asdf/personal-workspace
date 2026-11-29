@@ -1,0 +1,114 @@
+name: Draft CLI release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+
+  archive:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            asset: windows-x64
+            target: x86_64-pc-windows-msvc
+            exe: workspace.exe
+          - os: ubuntu-22.04
+            asset: linux-x64
+            target: x86_64-unknown-linux-gnu
+            exe: workspace
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+      - run: npm run check:version -- "$GITHUB_REF_NAME"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cli-notices
+          path: archive/licenses
+      - run: cargo build --release --locked --manifest-path cli/Cargo.toml --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          cp "cli/target/$TARGET/release/$EXE" archive/
+          cp cli/README.md archive/README.md
+          cp LICENSE THIRD-PARTY-NOTICES.md archive/
+          sysroot="$(rustc --print sysroot)"
+          if [[ "$ASSET" == windows-* ]]; then sysroot="$(cygpath -u "$sysroot")"; fi
+          for folder in rust rustc; do
+            notice="$sysroot/share/doc/$folder/COPYRIGHT-library.html"
+            if [[ -s "$notice" ]]; then
+              cp "$notice" archive/licenses/RUST-STDLIB.html
+              break
+            fi
+          done
+          test -s archive/licenses/RUST-STDLIB.html
+          test "$(archive/"$EXE" --version)" = "workspace ${GITHUB_REF_NAME#v}"
+          archive/"$EXE" --help
+          mkdir release
+          name="workspace-$GITHUB_REF_NAME-$ASSET"
+          if [[ "$ASSET" == windows-* ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'archive/*' -DestinationPath 'release/$name.zip'"
+          else
+            tar -C archive -czf "release/$name.tar.gz" .
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cli-${{ matrix.asset }}
+          path: release/
+          if-no-files-found: error
+
+  draft:
+    needs: archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: cli-*-x64
+          merge-multiple: true
+          path: release
+      - name: Generate checksums and create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          (
+            cd release
+            sha256sum "workspace-$tag-linux-x64.tar.gz" "workspace-$tag-windows-x64.zip" > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          awk -v version="## $tag" '$0 == version { active=1; next } active && /^## / { exit } active { print }' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
+          gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md" release/*
