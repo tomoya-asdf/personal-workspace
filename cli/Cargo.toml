@@ -14,7 +14,7 @@ anyhow = "1"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
-dialoguer = "0.11"
+dialoguer = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
