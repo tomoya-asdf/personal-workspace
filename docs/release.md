@@ -8,6 +8,12 @@
 4. 初回のロックファイルが未生成の場合は `npm install --package-lock-only --ignore-scripts`、`cargo generate-lockfile --manifest-path cli/Cargo.toml` と `cargo fmt --all --manifest-path cli/Cargo.toml` を実行します。ネット接続のあるGitHub Actionsでは「Generate release preparation files」から生成元のコミットに対応するファイルを取得できます。ロックファイルと整形済みRustをコミットし、Verifyの成功を確認してください。
 5. GitHubの設定で非公開の脆弱性報告と、必要な場合はmainの保護を有効にします。過去のコミットや生成物も確認してからPublicへ変更します。
 
+## WindowsのEXEを取得
+
+mainへのPush後、GitHubの **Actions → Verify → 対象の実行 → Artifacts** から `workspace-windows-x64` をダウンロードします。Windowsのビルドと起動確認が通れば、WebやComposeの結果を待たずに成果物が作られます。展開した `workspace.exe --version` でバージョンを確認してください。
+
+通常のPushとPRでは、WebのビルドとSQLiteテスト、CLIのビルドと起動確認を実行します。ブラウザ、PostgreSQL、Compose、依存監査まで確認する場合は、**Actions → Verify → Run workflow** で `full` を有効にします。
+
 ## タグからDraftを作成
 
 ```sh
@@ -18,6 +24,6 @@ git push origin v0.2.1
 
 バージョンはSemVerで管理します。Web表示と `/health` はnpmのバージョン、CLIはCargoのバージョンを参照します。タグ、両方のマニフェストとロックファイル、READMEとCHANGELOGを揃えます。
 
-タグのVerifyが通ると、Windows x64とLinux x64をビルドし、CLIとライセンス文書をアーカイブに梱包します。SHA-256とCHANGELOGの該当節を追加してDraftを作成します。Draftを展開して文書・ハッシュ・実機スモークを確認した後、GitHub画面で公開します。ARM64は検証待ちです。
+タグではRustのビルド・テスト、起動、依存監査、ライセンスとバージョンを確認します。Windows x64とLinux x64のビルド成果物にライセンス文書、SHA-256、CHANGELOGの該当節を添えてDraftを作成します。Draftを展開して文書・ハッシュ・実機スモークを確認した後、GitHub画面で公開します。ARM64は検証待ちです。
 
-WebのCycloneDX SBOMはVerifyの成果物に生成します。CLIの標準形式SBOMとArtifact Attestationsは今後の対象です。Attestationsは公開リポジトリで利用可能になった段階で専用ジョブに限定して導入できます。
+WebのCycloneDX SBOMは `full` を有効にした実行の成果物に生成します。CLIの標準形式SBOMとArtifact Attestationsは今後の対象です。

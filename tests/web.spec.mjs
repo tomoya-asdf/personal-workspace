@@ -45,7 +45,7 @@ test('saves a note edited in the rich editor', async ({ page }) => {
   await editor.fill('リッチエディタで更新');
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await expect(page.locator('.markdown').getByText('リッチエディタで更新')).toBeVisible();
+  await expect(page.locator('#app .note-content .markdown').getByText('リッチエディタで更新')).toBeVisible();
 });
 
 test('creates a task and opens its calendar placement form from the board', async ({ page }) => {
