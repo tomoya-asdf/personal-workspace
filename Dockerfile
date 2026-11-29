@@ -1,4 +1,4 @@
-FROM node:24.22.3-bookworm-slim AS build
+FROM node:26.13.1-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --no-audit --no-fund
@@ -10,7 +10,7 @@ COPY LICENSE ./
 COPY licenses/toast-ui-editor-3.2.2.txt ./licenses/
 RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune --omit=dev --no-audit --no-fund
 
-FROM node:24.22.3-bookworm-slim
+FROM node:26.13.1-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /app/package.json /app/LICENSE ./
