@@ -57,7 +57,7 @@ jobs:
           node scripts/npm-notices.mjs dist/licenses/npm
           npm sbom --sbom-format=cyclonedx > dist/npm.cdx.json
       - if: ${{ inputs.full }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: web-compliance
           path: dist/
@@ -176,7 +176,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then EXE="./target/$TARGET/release/PersonalWorkspace-Ver.$expected.exe"; fi
           test "$("$EXE" --version)" = "workspace $expected"
           "$EXE" --help
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: workspace-${{ matrix.asset }}
           path: cli/target/${{ matrix.target }}/release/${{ matrix.artifact }}
@@ -212,7 +212,7 @@ jobs:
               -o "../dist/licenses/rust-toolchain-$file"
             test -s "../dist/licenses/rust-toolchain-$file"
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cli-notices
           path: dist/licenses/
