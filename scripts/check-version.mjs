@@ -11,7 +11,6 @@ assert.equal(lock.packages[''].license, 'MIT', 'npm root package license');
 assert.equal(read('cli/Cargo.toml').match(/^version = "([^"]+)"/m)?.[1], version, 'Cargo.toml');
 assert.equal(read('cli/Cargo.lock').match(/^name = "workspace-cli"\r?\nversion = "([^"]+)"/m)?.[1], version, 'Cargo.lock');
 assert.equal(read('README.md').split(/\r?\n/)[0], '# Personal Workspace v' + version);
-assert.equal(read('CHANGELOG.md').match(/^## (v[^\s]+)/m)?.[1], 'v' + version);
 const nodeVersion = read('.node-version').trim();
 for (const line of read('Dockerfile').match(/^FROM node:.*$/gm) ?? []) {
   assert.ok(line.startsWith('FROM node:' + nodeVersion + '-'), 'Docker Node version');

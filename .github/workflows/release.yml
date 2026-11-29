@@ -59,7 +59,7 @@ jobs:
             chmod +x "archive/$EXE"
           fi
           cp cli/README.md archive/README.md
-          cp LICENSE THIRD-PARTY-NOTICES.md archive/
+          cp LICENSE archive/
           sysroot="$(rustc --print sysroot)"
           if [[ "$ASSET" == windows-* ]]; then sysroot="$(cygpath -u "$sysroot")"; fi
           for folder in rust rustc; do
@@ -111,6 +111,4 @@ jobs:
             sha256sum "workspace-$tag-linux-x64.tar.gz" "workspace-$tag-windows-x64.zip" > SHA256SUMS.txt
             sha256sum --check SHA256SUMS.txt
           )
-          awk -v version="## $tag" '$0 == version { active=1; next } active && /^## / { exit } active { print }' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
-          grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
-          gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md" release/*
+          gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes release/*

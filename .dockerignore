@@ -5,7 +5,6 @@
 !package-lock.json
 !tsconfig.json
 !LICENSE
-!THIRD-PARTY-NOTICES.md
 !src/
 !src/*.ts
 !src/client/

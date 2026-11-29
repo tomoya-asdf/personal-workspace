@@ -1,9 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{
-    DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, NaiveDateTime, TimeZone, Utc,
-};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use clap::{Parser, Subcommand};
-use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password, Select};
+use dialoguer::{theme::ColorfulTheme, Password};
 use reqwest::{
     blocking::{Client, Response},
     cookie::{CookieStore, Jar},
@@ -11,20 +9,21 @@ use reqwest::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     env, fs,
     io::{self, Read, Write},
     path::Path,
     process::Command,
     sync::Arc,
-    thread,
     time::Duration as Wait,
 };
 
+mod notification;
 mod profile;
 mod ui;
 mod update;
 
+use notification::{desktop_notification, WatchWorker};
 use profile::Profile;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8080";
@@ -45,11 +44,13 @@ struct Args {
 #[derive(Subcommand)]
 enum Action {
     Menu,
-    Watch,
     Tasks,
     Calendar,
     Notes,
     Timer,
+    View {
+        id: String,
+    },
     Edit {
         id: String,
     },
@@ -76,6 +77,7 @@ struct Api {
     base: Url,
     client: Client,
     cookies: Arc<Jar>,
+    notices: ui::Notices,
 }
 impl Api {
     fn new(url: &str) -> Result<Self> {
@@ -105,6 +107,7 @@ impl Api {
             base,
             client,
             cookies,
+            notices: ui::Notices::default(),
         })
     }
     fn set_session(&self, value: &str, attributes: &str) {
@@ -128,6 +131,9 @@ impl Api {
             .client
             .request(method, self.endpoint(path)?)
             .header("X-Workspace", "1");
+        if path == "watch" {
+            req = req.timeout(Wait::from_secs(3));
+        }
         if let Some(data) = data {
             req = req.json(&data);
         }
@@ -195,7 +201,7 @@ impl Api {
 }
 
 struct Connection {
-    api: Api,
+    api: Arc<Api>,
     remembered: bool,
 }
 
@@ -235,7 +241,10 @@ fn sign_in(url: &str, profile: Option<&Profile>, interactive: bool) -> Result<Co
             bail!("ログインセッションを取得できません。接続先URLを確認してください");
         }
     }
-    let mut connection = Connection { api, remembered };
+    let mut connection = Connection {
+        api: Arc::new(api),
+        remembered,
+    };
     if let Some(profile) = profile.filter(|_| interactive) {
         if let Err(err) = remember_settings(&mut connection, profile) {
             if !connection.remembered {
@@ -285,50 +294,44 @@ fn val<'a>(v: &'a Value, key: &str) -> &'a str {
 fn rows<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
-fn pick(prompt: &str, items: &[&str]) -> Result<usize> {
-    Ok(Select::with_theme(&ColorfulTheme::default())
-        .with_prompt(prompt)
-        .items(items)
-        .default(0)
-        .interact()?)
+fn pick(prompt: &str, labels: &[&str]) -> Result<usize> {
+    let items: Vec<_> = labels.iter().map(|&label| (label, "")).collect();
+    ui::dashboard(prompt, &items, 0)?.ok_or_else(|| ui::BackToMenu.into())
 }
 fn input(prompt: &str, default: &str) -> Result<String> {
-    let theme = ColorfulTheme::default();
-    let mut p = Input::<String>::with_theme(&theme);
-    p = p
-        .with_prompt(prompt)
-        .allow_empty(true)
-        .with_initial_text(default.to_string());
-    Ok(p.interact_text()?)
+    ui::input(prompt, default)
+}
+fn prompt_url(default: &str) -> Result<String> {
+    required("接続先URL", default)
+}
+fn select_index(prompt: &str, labels: &[String], selected: usize) -> Result<Option<usize>> {
+    let items: Vec<_> = labels.iter().map(|label| (label.as_str(), "")).collect();
+    ui::dashboard(prompt, &items, selected)
 }
 
-fn prompt_url(default: &str) -> Result<String> {
-    Ok(Input::<String>::with_theme(&ColorfulTheme::default())
-        .with_prompt("接続先URL")
-        .default(default.to_owned())
-        .interact_text()?)
-}
 fn choose_row<'a>(prompt: &str, items: &'a [Value]) -> Result<Option<&'a Value>> {
     if items.is_empty() {
-        println!("データがありません");
+        pick("データがありません", &["戻る"])?;
         return Ok(None);
     }
-    let labels: Vec<String> = items
+    let choices: Vec<_> = items
         .iter()
-        .map(|r| format!("{}  {}", clean(val(r, "title")), clean(val(r, "id"))))
+        .map(|row| {
+            let detail = if !val(row, "start_at").is_empty() {
+                display_date(val(row, "start_at"), enabled(row, "all_day"))
+            } else if row.get("folder").is_some() {
+                clean(val(row, "folder"))
+            } else {
+                clean(val(row, "due_date"))
+            };
+            (clean(val(row, "title")), detail)
+        })
         .collect();
-    let mut options = vec!["← 戻る".to_string()];
-    options.extend(labels);
-    let idx = Select::with_theme(&ColorfulTheme::default())
-        .with_prompt(prompt)
-        .items(&options)
-        .default(0)
-        .interact()?;
-    Ok(if idx == 0 {
-        None
-    } else {
-        Some(&items[idx - 1])
-    })
+    let labels: Vec<_> = choices
+        .iter()
+        .map(|(title, detail)| (title.as_str(), detail.as_str()))
+        .collect();
+    Ok(ui::dashboard(prompt, &labels, 0)?.map(|idx| &items[idx]))
 }
 fn required(prompt: &str, default: &str) -> Result<String> {
     let v = input(prompt, default)?;
@@ -338,41 +341,84 @@ fn required(prompt: &str, default: &str) -> Result<String> {
     Ok(v)
 }
 fn boolean(prompt: &str, current: bool) -> Result<bool> {
-    Ok(Confirm::with_theme(&ColorfulTheme::default())
-        .with_prompt(prompt)
-        .default(current)
-        .interact()?)
+    let selection = ui::dashboard(
+        prompt,
+        &[("はい", ""), ("いいえ", "")],
+        usize::from(!current),
+    )?;
+    selection
+        .map(|i| i == 0)
+        .ok_or_else(|| ui::BackToMenu.into())
 }
 fn field_choice(prompt: &str, options: &[&str], current: &str) -> Result<String> {
-    let n = Select::with_theme(&ColorfulTheme::default())
-        .with_prompt(prompt)
-        .items(options)
-        .default(options.iter().position(|x| *x == current).unwrap_or(0))
-        .interact()?;
+    let items: Vec<_> = options.iter().map(|&option| (option, "")).collect();
+    let selected = options
+        .iter()
+        .position(|&option| option == current)
+        .unwrap_or(0);
+    let n = ui::dashboard(prompt, &items, selected)?.ok_or(ui::BackToMenu)?;
     Ok(options[n].to_string())
+}
+fn category(state: &Value, current: &str) -> Result<String> {
+    let categories: BTreeSet<_> = rows(state, "tasks")
+        .iter()
+        .chain(rows(state, "events"))
+        .map(|row| val(row, "category"))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut names = vec![""];
+    names.extend(categories);
+    let mut options: Vec<_> = names
+        .iter()
+        .map(|&name| {
+            if name.is_empty() {
+                "未分類".into()
+            } else {
+                clean(name)
+            }
+        })
+        .collect();
+    options.push("新しいカテゴリを入力".into());
+    let default = names.iter().position(|&name| name == current).unwrap_or(0);
+    let selected = select_index("カテゴリ", &options, default)?.ok_or(ui::BackToMenu)?;
+    if selected == names.len() {
+        Ok(required("新しいカテゴリ", "")?.trim().to_owned())
+    } else {
+        Ok(names[selected].to_owned())
+    }
 }
 fn enabled(v: &Value, k: &str) -> bool {
     v[k].as_i64() == Some(1) || v[k].as_bool() == Some(true)
 }
 fn linked_task(state: &Value, current: &str) -> Result<Value> {
-    let ts = rows(state, "tasks");
+    let tasks = rows(state, "tasks");
     let mut labels = vec!["なし".to_string()];
-    labels.extend(ts.iter().map(|t| clean(val(t, "title"))));
-    let i = Select::with_theme(&ColorfulTheme::default())
-        .with_prompt("関連タスク")
-        .items(&labels)
-        .default(
-            ts.iter()
-                .position(|t| val(t, "id") == current)
-                .map(|x| x + 1)
-                .unwrap_or(0),
-        )
-        .interact()?;
-    Ok(if i == 0 {
+    labels.extend(tasks.iter().map(|task| clean(val(task, "title"))));
+    let default = tasks
+        .iter()
+        .position(|task| val(task, "id") == current)
+        .map_or(0, |i| i + 1);
+    let selected = select_index("関連タスク", &labels, default)?.ok_or(ui::BackToMenu)?;
+    Ok(if selected == 0 {
         Value::Null
     } else {
-        ts[i - 1]["id"].clone()
+        tasks[selected - 1]["id"].clone()
     })
+}
+fn category_label(row: &Value) -> String {
+    let category = val(row, "category");
+    if category.is_empty() {
+        "未分類".into()
+    } else {
+        clean(category)
+    }
+}
+fn list_entries(state: &Value, key: &str, format: impl Fn(&Value) -> String) -> Vec<String> {
+    let mut entries: Vec<_> = rows(state, key).iter().map(format).collect();
+    if entries.is_empty() {
+        entries.push("登録なし".into());
+    }
+    entries
 }
 fn print_list(state: &Value, key: &str) {
     for r in rows(state, key) {
@@ -389,7 +435,7 @@ fn print_list(state: &Value, key: &str) {
         );
     }
 }
-fn task_form(old: &Value) -> Result<Value> {
+fn task_form(old: &Value, state: &Value) -> Result<Value> {
     let title = required("タイトル", val(old, "title"))?;
     let description = input("説明（1行）", val(old, "description"))?;
     let status = field_choice("状態", &["todo", "doing", "done"], val(old, "status"))?;
@@ -408,7 +454,7 @@ fn task_form(old: &Value) -> Result<Value> {
         &old["estimate_minutes"].as_i64().unwrap_or(0).to_string(),
     )?
     .parse::<u32>()?;
-    let category = input("カテゴリ", val(old, "category"))?;
+    let category = category(state, val(old, "category"))?;
     let kiosk = boolean("Kioskに公開", enabled(old, "kiosk"))?;
     Ok(
         json!({"title":title,"description":description,"status":status,"priority":priority,"due_date":due,"estimate_minutes":estimate,"category":category,"kiosk":kiosk}),
@@ -417,26 +463,37 @@ fn task_form(old: &Value) -> Result<Value> {
 fn tasks(api: &Api) -> Result<()> {
     loop {
         let s = api.state()?;
-        match pick(
-            "タスク",
-            &[
-                "一覧 / 編集",
-                "新規作成",
-                "状態変更",
-                "集中タイマー開始",
-                "削除",
-                "戻る",
-            ],
-        )? {
-            0 => {
+        let entries = list_entries(&s, "tasks", |task| {
+            let status = match val(task, "status") {
+                "doing" => "進行中",
+                "done" => "完了",
+                _ => "未着手",
+            };
+            format!(
+                "{status}  {}  {}  {}",
+                clean(val(task, "due_date")),
+                clean(val(task, "title")),
+                category_label(task)
+            )
+        });
+        let items = [
+            ("編集", "既存タスクを更新"),
+            ("新規作成", "タイトル・期限・カテゴリを登録"),
+            ("状態変更", "未着手・進行中・完了"),
+            ("集中タイマー開始", "タスクを選択"),
+            ("削除", "タスクを選択"),
+            ("メニューに戻る", ""),
+        ];
+        match ui::page("タスク", &items, 0, &entries, Some(&api.notices))? {
+            Some(0) => {
                 if let Some(t) = choose_row("編集", rows(&s, "tasks"))? {
-                    api.put(&format!("tasks/{}", val(t, "id")), task_form(t)?)?;
+                    api.put(&format!("tasks/{}", val(t, "id")), task_form(t, &s)?)?;
                 }
             }
-            1 => {
-                api.post("tasks", task_form(&json!({}))?)?;
+            Some(1) => {
+                api.post("tasks", task_form(&json!({}), &s)?)?;
             }
-            2 => {
+            Some(2) => {
                 if let Some(t) = choose_row("状態変更", rows(&s, "tasks"))? {
                     let mut data = t.clone();
                     data["status"] = json!(field_choice(
@@ -447,12 +504,12 @@ fn tasks(api: &Api) -> Result<()> {
                     api.put(&format!("tasks/{}", val(t, "id")), data)?;
                 }
             }
-            3 => {
+            Some(3) => {
                 if let Some(t) = choose_row("集中対象", rows(&s, "tasks"))? {
                     start_timer(api, Some(val(t, "id")), "focus")?;
                 }
             }
-            4 => {
+            Some(4) => {
                 if let Some(t) = choose_row("削除対象", rows(&s, "tasks"))? {
                     if boolean("削除しますか", false)? {
                         api.delete(&format!("tasks/{}", val(t, "id")))?;
@@ -530,19 +587,38 @@ fn event_form(old: &Value, state: &Value) -> Result<Value> {
     )?;
     let description = input("説明（1行）", val(old, "description"))?;
     let task_id = linked_task(state, val(old, "task_id"))?;
+    let category = category(state, val(old, "category"))?;
     let kiosk = boolean("Kioskに公開", enabled(old, "kiosk"))?;
     Ok(
-        json!({"title":title,"all_day":all,"start_at":start_at,"end_at":end_at,"repeat_rule":repeat_rule,"repeat_until":repeat_until,"color":color,"description":description,"task_id":task_id,"kiosk":kiosk}),
+        json!({"title":title,"all_day":all,"start_at":start_at,"end_at":end_at,"repeat_rule":repeat_rule,"repeat_until":repeat_until,"color":color,"category":category,"description":description,"task_id":task_id,"kiosk":kiosk}),
     )
 }
 fn calendar(api: &Api) -> Result<()> {
     loop {
         let s = api.state()?;
-        match pick(
-            "カレンダー（シリーズ単位）",
-            &["予定一覧 / 編集", "新規作成", "削除", "戻る"],
-        )? {
-            0 => {
+        let entries = list_entries(&s, "events", |event| {
+            let all = enabled(event, "all_day");
+            let repeat = matches!(
+                val(event, "repeat_rule"),
+                "daily" | "weekly" | "monthly" | "yearly"
+            );
+            format!(
+                "{}{}  {}{}  {}",
+                display_date(val(event, "start_at"), all),
+                if all { " 終日" } else { "" },
+                if repeat { "↻ " } else { "" },
+                clean(val(event, "title")),
+                category_label(event)
+            )
+        });
+        let items = [
+            ("編集", "予定シリーズを選択"),
+            ("新規作成", "日時・繰り返し・カテゴリを登録"),
+            ("削除", "シリーズ全体を削除"),
+            ("メニューに戻る", ""),
+        ];
+        match ui::page("カレンダー", &items, 0, &entries, Some(&api.notices))? {
+            Some(0) => {
                 if let Some(e) = choose_row("予定", rows(&s, "events"))? {
                     println!(
                         "開始 {} / 繰り返し {}",
@@ -552,10 +628,10 @@ fn calendar(api: &Api) -> Result<()> {
                     api.put(&format!("events/{}", val(e, "id")), event_form(e, &s)?)?;
                 }
             }
-            1 => {
+            Some(1) => {
                 api.post("events", event_form(&json!({}), &s)?)?;
             }
-            2 => {
+            Some(2) => {
                 if let Some(e) = choose_row("削除対象（シリーズ全体）", rows(&s, "events"))?
                 {
                     if boolean("削除しますか", false)? {
@@ -566,6 +642,27 @@ fn calendar(api: &Api) -> Result<()> {
             _ => return Ok(()),
         }
     }
+}
+fn view_note(api: &Api, note: &Value) -> Result<()> {
+    let mut url = api.base.clone();
+    url.query_pairs_mut().append_pair("note", val(note, "id"));
+    open_browser(url.as_str())
+}
+
+pub(crate) fn open_browser(url: &str) -> Result<()> {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let program = "xdg-open";
+    Command::new(program)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("ブラウザーを開けません")?;
+    Ok(())
 }
 fn editor_command() -> Result<Vec<String>> {
     if let Ok(exe) = env::var("WORKSPACE_EDITOR") {
@@ -648,36 +745,52 @@ fn note_metadata(old: &Value, state: &Value) -> Result<Value> {
 fn notes(api: &Api) -> Result<()> {
     loop {
         let s = api.state()?;
-        match pick(
-            "ノート",
-            &[
-                "外部エディタで編集",
-                "新規作成",
-                "メタデータ編集",
-                "履歴・復元",
-                "ファイル添付",
-                "削除",
-                "戻る",
-            ],
-        )? {
-            0 => {
+        let entries = list_entries(&s, "notes", |note| {
+            let folder = val(note, "folder");
+            format!(
+                "{}  {}",
+                clean(val(note, "title")),
+                if folder.is_empty() {
+                    "未分類".into()
+                } else {
+                    clean(folder)
+                }
+            )
+        });
+        let items = [
+            ("ノートを閲覧", "ブラウザーでプレビュー"),
+            ("外部エディタで編集", "Markdown本文を更新"),
+            ("新規作成", "フォルダにノートを追加"),
+            ("メタデータ編集", "タイトル・フォルダ・タグ"),
+            ("履歴・復元", "以前の版を確認"),
+            ("ファイル添付", "ノートを選択"),
+            ("削除", "ノートを選択"),
+            ("メニューに戻る", ""),
+        ];
+        match ui::page("ノート", &items, 0, &entries, Some(&api.notices))? {
+            Some(0) => {
+                if let Some(note) = choose_row("閲覧するノート", rows(&s, "notes"))? {
+                    view_note(api, note)?;
+                }
+            }
+            Some(1) => {
                 if let Some(n) = choose_row("編集対象", rows(&s, "notes"))? {
                     edit_file(api, n)?;
                 }
             }
-            1 => {
+            Some(2) => {
                 let r = api.post("notes", note_metadata(&json!({}), &s)?)?;
                 let next = api.state()?;
                 if let Some(n) = rows(&next, "notes").iter().find(|n| n["id"] == r["id"]) {
                     edit_file(api, n)?;
                 }
             }
-            2 => {
+            Some(3) => {
                 if let Some(n) = choose_row("編集対象", rows(&s, "notes"))? {
                     api.put(&format!("notes/{}", val(n, "id")), note_metadata(n, &s)?)?;
                 }
             }
-            3 => {
+            Some(4) => {
                 if let Some(n) = choose_row("履歴対象", rows(&s, "notes"))? {
                     let nid = val(n, "id");
                     let revs = api.get(&format!("notes/{nid}/revisions"))?;
@@ -697,10 +810,7 @@ fn notes(api: &Api) -> Result<()> {
                             )
                         })
                         .collect();
-                    let idx = Select::with_theme(&ColorfulTheme::default())
-                        .with_prompt("履歴")
-                        .items(&labels)
-                        .interact_opt()?;
+                    let idx = select_index("履歴", &labels, 0)?;
                     if let Some(idx) = idx {
                         let r = &revs[idx];
                         println!("{}", clean(val(r, "content")));
@@ -713,13 +823,12 @@ fn notes(api: &Api) -> Result<()> {
                     }
                 }
             }
-            4 => {
+            Some(5) => {
                 if let Some(n) = choose_row("添付対象", rows(&s, "notes"))? {
                     let nid = val(n, "id");
                     let path = required("ファイルのパス", "")?;
                     let a = api.upload(nid, Path::new(&path))?;
-                    let filename =
-                        val(&a, "filename").replace(|c: char| matches!(c, '[' | ']' | '\\'), "_");
+                    let filename = val(&a, "filename").replace(['[', ']', '\\'], "_");
                     let img = val(&a, "mime").starts_with("image/");
                     let link = format!(
                         "{}[{}]({}{})",
@@ -736,7 +845,7 @@ fn notes(api: &Api) -> Result<()> {
                     )?;
                 }
             }
-            5 => {
+            Some(6) => {
                 if let Some(n) = choose_row("削除対象", rows(&s, "notes"))? {
                     if boolean("ノート・履歴・添付を削除しますか", false)? {
                         api.delete(&format!("notes/{}", val(n, "id")))?;
@@ -762,188 +871,96 @@ fn timer(api: &Api) -> Result<()> {
         let s = api.state()?;
         let t = &s["timer"];
         if t.is_null() {
-            println!("待機中");
-            match pick(
-                "タイマー",
-                &["集中開始", "休憩開始", "通知監視モード", "戻る"],
-            )? {
-                0 => start_timer(api, None, "focus")?,
-                1 => start_timer(api, None, "break")?,
-                2 => return watch(api),
+            let items = [
+                ("集中開始", "既定 25分"),
+                ("休憩開始", "既定 5分"),
+                ("メニューに戻る", ""),
+            ];
+            match ui::page("ポモドーロ / 待機中", &items, 0, &[], Some(&api.notices))? {
+                Some(0) => start_timer(api, None, "focus")?,
+                Some(1) => start_timer(api, None, "break")?,
                 _ => return Ok(()),
             }
         } else {
-            println!(
-                "{} / {} 秒 / {}",
-                clean(val(t, "task_title")),
-                t["remaining_seconds"],
-                clean(val(t, "status"))
+            let paused = val(t, "status") == "paused";
+            let remaining = t["remaining_seconds"].as_u64().unwrap_or_default();
+            let kind = if val(t, "kind") == "break" {
+                "休憩"
+            } else {
+                "集中"
+            };
+            let title = clean(val(t, "task_title"));
+            let detail = format!(
+                "ポモドーロ / {kind} / {} / {remaining_minutes:02}:{remaining_seconds:02}  {title}",
+                if paused { "一時停止" } else { "実行中" },
+                remaining_minutes = remaining / 60,
+                remaining_seconds = remaining % 60
             );
-            match pick(
-                "タイマー",
-                &[
-                    if val(t, "status") == "paused" {
-                        "再開"
-                    } else {
-                        "一時停止"
-                    },
-                    "停止",
-                    "通知監視モード",
-                    "戻る",
-                ],
-            )? {
-                0 => {
-                    api.post("timer/action",json!({"id":t["id"],"action":if val(t,"status")=="paused"{"resume"}else{"pause"}}))?;
+            let items = [
+                (if paused { "再開" } else { "一時停止" }, ""),
+                ("停止", ""),
+                ("更新", "残り時間を取得"),
+                ("メニューに戻る", ""),
+            ];
+            match ui::page(&detail, &items, 0, &[], Some(&api.notices))? {
+                Some(0) => {
+                    api.post(
+                        "timer/action",
+                        json!({"id":t["id"],"action":if paused {"resume"} else {"pause"}}),
+                    )?;
                 }
-                1 => {
+                Some(1) => {
                     api.post("timer/action", json!({"id":t["id"],"action":"stop"}))?;
                 }
-                2 => return watch(api),
+                Some(2) => {}
                 _ => return Ok(()),
             }
         }
     }
 }
-fn notify(title: &str, body: &str) {
-    println!("\x07{}: {}", clean(title), clean(body));
-    let _ = io::stdout().flush();
-    #[cfg(windows)]
-    {
-        use tauri_winrt_notification::Toast;
-        if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID)
-            .title(&clean(title))
-            .text1(&clean(body))
-            .show()
-        {
-            eprintln!("Windows通知失敗: {e:?}");
-        }
-    }
-}
-fn next_occurrences(e: &Value, now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
-    if enabled(e, "all_day") {
-        return vec![];
-    }
-    let Ok(origin) = DateTime::parse_from_rfc3339(val(e, "start_at")) else {
-        return vec![];
-    };
-    let origin = origin.with_timezone(&jst());
-    let current = now.with_timezone(&jst());
-    let rule = val(e, "repeat_rule");
-    let diff = (current.date_naive() - origin.date_naive())
-        .num_days()
-        .max(0);
-    let md = ((current.year() - origin.year()) * 12 + current.month() as i32
-        - origin.month() as i32)
-        .max(0) as u32;
-    let start = match rule {
-        "daily" => diff as u32,
-        "weekly" => (diff / 7) as u32,
-        "monthly" => md,
-        "yearly" => md / 12,
-        _ => 0,
-    };
-    let count = if rule == "none" || rule.is_empty() {
-        1
-    } else {
-        3
-    };
-    let mut out = vec![];
-    for i in start..start + count {
-        let d = match rule {
-            "daily" => origin.checked_add_signed(Duration::days(i as i64)),
-            "weekly" => origin.checked_add_signed(Duration::days(i as i64 * 7)),
-            "monthly" => origin
-                .checked_add_months(Months::new(i))
-                .filter(|d| d.day() == origin.day()),
-            "yearly" => origin
-                .checked_add_months(Months::new(i * 12))
-                .filter(|d| d.day() == origin.day()),
-            _ => Some(origin),
-        };
-        if let Some(d) = d {
-            let until = val(e, "repeat_until");
-            if !until.is_empty() && d.format("%Y-%m-%d").to_string().as_str() > until {
-                continue;
-            }
-            let t = d.with_timezone(&Utc);
-            if t >= now && t <= now + Duration::minutes(5) {
-                out.push(t);
-            }
-        }
-    }
-    out
-}
-fn watch(api: &Api) -> Result<()> {
-    println!(
-        "通知監視中（Ctrl+Cで終了）。5分以内の予定・期限到来タスク・タイマー完了を通知します。"
-    );
-    let since = Utc::now() - Duration::seconds(10);
-    let mut seen = HashSet::<String>::new();
+fn devices(api: &Api) -> Result<()> {
     loop {
-        match api.get("watch") {
-            Ok(s) => {
-                let now = DateTime::parse_from_rfc3339(val(&s, "server_now"))
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                let today = now.with_timezone(&jst()).format("%Y-%m-%d").to_string();
-                for h in rows(&s, "history") {
-                    if val(h, "status") == "completed"
-                        && DateTime::parse_from_rfc3339(val(h, "ended_at"))
-                            .map(|d| d.with_timezone(&Utc) >= since)
-                            .unwrap_or(false)
-                        && seen.insert(format!("timer:{}", val(h, "id")))
-                    {
-                        notify(
-                            "ポモドーロ完了",
-                            if val(h, "task_title").is_empty() {
-                                "タイマーが完了しました"
-                            } else {
-                                val(h, "task_title")
-                            },
-                        );
-                    }
-                }
-                for t in rows(&s, "tasks") {
-                    let due = val(t, "due_date");
-                    if val(t, "status") != "done"
-                        && !due.is_empty()
-                        && due <= today.as_str()
-                        && seen.insert(format!("task:{}:{today}", val(t, "id")))
-                    {
-                        notify("タスク期限", val(t, "title"));
-                    }
-                }
-                for e in rows(&s, "events") {
-                    for at in next_occurrences(e, now) {
-                        if seen.insert(format!("event:{}:{}", val(e, "id"), at.timestamp())) {
-                            notify("5分以内の予定", val(e, "title"));
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("監視エラー: {e}");
-                if unauthorized(&e) {
-                    return Err(e).context("CLIを再起動してログインしてください");
-                }
-            }
+        let devices = api.get("devices")?;
+        let entries: Vec<_> = devices
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|device| {
+                let status = if !device["revoked_at"].is_null() {
+                    "解除済み"
+                } else if !device["paired_at"].is_null() {
+                    "登録済み"
+                } else {
+                    "登録待ち"
+                };
+                format!("{status}  {}", clean(val(device, "name")))
+            })
+            .collect();
+        let items = [
+            ("登録コードを発行", "新しいKiosk端末を登録"),
+            ("メニューに戻る", ""),
+        ];
+        if ui::page("Kiosk端末", &items, 0, &entries, Some(&api.notices))? != Some(0) {
+            return Ok(());
         }
-        thread::sleep(Wait::from_secs(5));
+        let result = api.post("devices", json!({"name":required("端末名","")?}))?;
+        let code = format!("登録コード（10分有効）  {}", clean(val(&result, "code")));
+        pick(&code, &["閉じる"])?;
     }
 }
+
 enum MenuExit {
     Close,
     Switch(String),
     SignOut,
 }
 
-fn menu(api: &Api) -> Result<MenuExit> {
+fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
     const ITEMS: &[ui::Item<'_>] = &[
-        ("タスク", "一覧・追加・進捗管理"),
         ("カレンダー", "予定と繰り返しの管理"),
+        ("タスク", "一覧・追加・進捗管理"),
         ("ノート", "閲覧・外部エディタで編集"),
         ("ポモドーロ", "集中・休憩タイマー"),
-        ("通知監視", "Ctrl+C で停止"),
         ("JSON エクスポート", "予定・タスク・ノートを書き出し"),
         ("Kiosk 端末", "端末一覧と登録コード"),
         ("接続先を変更", "別のサーバーでログイン"),
@@ -957,17 +974,23 @@ fn menu(api: &Api) -> Result<MenuExit> {
         let detail = status
             .take()
             .unwrap_or_else(|| format!("接続先  {}", api.base));
-        let Some(choice) = ui::dashboard(&detail, ITEMS, selected)? else {
-            return Ok(MenuExit::Close);
+        let choice = if std::mem::take(&mut open_timer) {
+            3
+        } else {
+            match ui::menu(&detail, ITEMS, selected, &api.notices) {
+                Ok(Some(choice)) => choice,
+                Ok(None) => return Ok(MenuExit::Close),
+                Err(e) if e.is::<ui::BackToMenu>() => return Ok(MenuExit::Close),
+                Err(e) => return Err(e),
+            }
         };
         selected = choice;
         let result = match choice {
-            0 => tasks(api),
-            1 => calendar(api),
+            0 => calendar(api),
+            1 => tasks(api),
             2 => notes(api),
             3 => timer(api),
-            4 => watch(api),
-            5 => (|| {
+            4 => (|| {
                 let path = required("保存先", "workspace-export.json")?;
                 if Path::new(&path).exists() && !boolean("上書きしますか", false)? {
                     return Ok(());
@@ -976,34 +999,24 @@ fn menu(api: &Api) -> Result<MenuExit> {
                 status = Some("出力しました（添付本体はDBバックアップ対象）".into());
                 Ok(())
             })(),
-            6 => (|| {
-                let devices = api.get("devices")?;
-                for d in devices.as_array().into_iter().flatten() {
-                    println!("{} / {}", clean(val(d, "name")), clean(val(d, "id")));
-                }
-                if boolean("登録コード発行", false)? {
-                    let r = api.post("devices", json!({"name":required("端末名","")?}))?;
-                    println!("コード: {}（10分有効）", val(&r, "code"));
-                    pick("確認後に Enter", &["メニューに戻る"])?;
-                }
-                Ok(())
-            })(),
-            7 => {
-                let url = prompt_url(api.base.as_str())?;
-                if url.trim() != api.base.as_str() {
-                    return Ok(MenuExit::Switch(url));
-                }
-                Ok(())
-            }
-            8 => (|| {
+            5 => devices(api),
+            6 => match prompt_url(api.base.as_str()) {
+                Ok(url) if url.trim() != api.base.as_str() => return Ok(MenuExit::Switch(url)),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
+            7 => (|| {
                 update::check()?;
-                pick("確認後に Enter", &["メニューに戻る"])?;
+                pick("更新確認", &["メニューに戻る"])?;
                 Ok(())
             })(),
-            9 => return Ok(MenuExit::SignOut),
+            8 => return Ok(MenuExit::SignOut),
             _ => return Ok(MenuExit::Close),
         };
         if let Err(e) = result {
+            if e.is::<ui::BackToMenu>() {
+                continue;
+            }
             if unauthorized(&e) {
                 return Err(e).context("CLIを再起動してログインしてください");
             }
@@ -1012,27 +1025,39 @@ fn menu(api: &Api) -> Result<MenuExit> {
     }
 }
 
-fn run_menu(url: Option<String>, profile: Option<&Profile>) -> Result<()> {
+fn run_menu(url: Option<String>, profile: Option<&Profile>, mut open_timer: bool) -> Result<()> {
     println!("{}", ui::TITLE);
     let mut url = configured_url(url, profile);
     loop {
         let target = match url.take() {
             Some(url) => url,
-            None => prompt_url(DEFAULT_URL)?,
+            None => match prompt_url(DEFAULT_URL) {
+                Ok(url) => url,
+                Err(e) if e.is::<ui::BackToMenu>() => return Ok(()),
+                Err(e) => return Err(e),
+            },
         };
         let connection = match sign_in(&target, profile, true) {
             Ok(connection) => connection,
+            Err(err) if err.is::<ui::BackToMenu>() => return Ok(()),
             Err(err) => {
                 eprintln!("接続できません: {err:#}");
-                if !boolean("接続先を確認してもう一度試しますか", true)? {
+                if !confirm_retry(|| boolean("接続先を確認してもう一度試しますか", true))?
+                {
                     return Ok(());
                 }
-                url = Some(prompt_url(&target)?);
+                url = match prompt_url(&target) {
+                    Ok(url) => Some(url),
+                    Err(e) if e.is::<ui::BackToMenu>() => return Ok(()),
+                    Err(e) => return Err(e),
+                };
                 continue;
             }
         };
         let api = &connection.api;
-        let result = menu(api);
+        let watcher = WatchWorker::start(Arc::clone(api));
+        let result = menu(api, std::mem::take(&mut open_timer));
+        drop(watcher);
         if matches!(result, Ok(MenuExit::SignOut)) {
             let revoke = api.logout();
             if let Some(profile) = profile {
@@ -1051,6 +1076,13 @@ fn run_menu(url: Option<String>, profile: Option<&Profile>) -> Result<()> {
     }
 }
 
+fn confirm_retry(action: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    match action() {
+        Err(e) if e.is::<ui::BackToMenu>() => Ok(false),
+        result => result,
+    }
+}
+
 fn configured_url(url: Option<String>, profile: Option<&Profile>) -> Option<String> {
     url.or_else(|| profile.and_then(|p| load_setting(p.server())))
         .or_else(|| env::var("WORKSPACE_URL").ok())
@@ -1062,11 +1094,14 @@ fn main() -> Result<()> {
     let profile = profile.as_ref();
     let command = args.command.unwrap_or(Action::Menu);
     match command {
-        Action::Menu => return run_menu(args.url, profile),
+        Action::Menu | Action::Timer => {
+            return run_menu(args.url, profile, matches!(command, Action::Timer))
+        }
         Action::Update => return update::check(),
         Action::TestNotification => {
-            notify("Personal Workspace", "通知テスト");
-            return Ok(());
+            println!("\x07Personal Workspace  通知テスト");
+            let _ = io::stdout().flush();
+            return desktop_notification("Personal Workspace", "通知テスト");
         }
         _ => {}
     }
@@ -1074,7 +1109,6 @@ fn main() -> Result<()> {
     let connection = sign_in(url.as_deref().unwrap_or(DEFAULT_URL), profile, false)?;
     let api = &connection.api;
     let result = (|| match command {
-        Action::Watch => watch(api),
         Action::Tasks => {
             print_list(&api.state()?, "tasks");
             Ok(())
@@ -1087,16 +1121,20 @@ fn main() -> Result<()> {
             print_list(&api.state()?, "notes");
             Ok(())
         }
-        Action::Timer => timer(api),
-        Action::Edit { id } => {
+        Action::Edit { ref id } | Action::View { ref id } => {
             let state = api.state()?;
             let n = rows(&state, "notes")
                 .iter()
-                .find(|n| val(n, "id") == id)
+                .find(|n| val(n, "id") == *id)
                 .ok_or_else(|| anyhow!("ノートがありません"))?;
-            edit_file(api, n)
+            if matches!(command, Action::View { .. }) {
+                view_note(api, n)
+            } else {
+                let _watcher = WatchWorker::start(Arc::clone(api));
+                edit_file(api, n)
+            }
         }
-        Action::Menu | Action::Update | Action::TestNotification => unreachable!(),
+        Action::Menu | Action::Timer | Action::Update | Action::TestNotification => unreachable!(),
     })();
     if !connection.remembered {
         let _ = api.logout();
@@ -1113,21 +1151,5 @@ mod tests {
             parse_date("2026-12-01 00:30", false).unwrap(),
             "2026-12-01T00:30:00+09:00"
         );
-    }
-    #[test]
-    fn repeated_jst_event() {
-        let now = DateTime::parse_from_rfc3339("2026-12-31T15:26:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let e = json!({"start_at":"2026-11-30T15:30:00Z","all_day":0,"repeat_rule":"monthly","repeat_until":"2027-01-01"});
-        assert_eq!(next_occurrences(&e, now).len(), 1);
-    }
-    #[test]
-    fn no_ended_series_notification() {
-        let now = DateTime::parse_from_rfc3339("2026-12-31T15:26:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let e = json!({"start_at":"2026-11-30T15:30:00Z","all_day":0,"repeat_rule":"monthly","repeat_until":"2026-12-31"});
-        assert!(next_occurrences(&e, now).is_empty());
     }
 }

@@ -6,14 +6,14 @@ COPY src ./src
 COPY vendor ./vendor
 COPY scripts/build-vendor.mjs scripts/npm-notices.mjs ./scripts/
 COPY public/index.html public/style.css public/manifest.webmanifest public/icon.svg ./public/
-COPY LICENSE THIRD-PARTY-NOTICES.md ./
+COPY LICENSE ./
 COPY licenses/toast-ui-editor-3.2.2.txt ./licenses/
 RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune --omit=dev --no-audit --no-fund
 
 FROM node:24.22.3-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production
-COPY --from=build /app/package.json /app/LICENSE /app/THIRD-PARTY-NOTICES.md ./
+COPY --from=build /app/package.json /app/LICENSE ./
 COPY --from=build /app/src ./src
 COPY --from=build /app/public ./public
 COPY --from=build /app/node_modules ./node_modules

@@ -14,9 +14,11 @@ WindowsのMSVC版で `VCRUNTIME140.dll` などが見つからない場合は、[
 
 初回は接続先URLと `APP_PASSWORD` を入力します。ログイン後に、URLを次回も使うか、ログインをこの端末で7日間保持するかを選びます。VPSにはブラウザーで開くHTTPS URLを指定します。
 
-メインメニューはマウス、または矢印キーとEnterで操作できます。「接続先を変更」で別のURLに接続し、「ログアウト」で現在の接続先のログイン保持を解除できます。CLIからURLを指定する場合は `workspace --url <URL>` を使います。省略時は保存済みURL、`WORKSPACE_URL` の順に参照します。
+メニューはマウス、または矢印キーとEnterで操作できます。カレンダーとタスクの一覧は各画面上部にあります。`Tab` で一覧と操作を切り替え、矢印キーや `Page Up` / `Page Down` で一覧をスクロールできます。操作画面で `q` を押すとメニューに戻り、メニューで `q` を押すと終了します。文字入力中は `Esc` でメニューに戻ります。
 
-操作可能なサブコマンドは `workspace --help` で確認できます。`workspace tasks` はタスク一覧、`workspace edit <id>` はノート編集です。ZIPから展開したEXEで使う場合は `./PersonalWorkspace-Ver.<バージョン>.exe --help` のように指定します。
+「接続先を変更」で別のURLに接続し、「ログアウト」で現在の接続先のログイン保持を解除できます。CLIからURLを指定する場合は `workspace --url <URL>` を使います。省略時は保存済みURL、`WORKSPACE_URL` の順に参照します。
+
+操作可能なサブコマンドは `workspace --help` で確認できます。`workspace tasks` はタスク一覧、`workspace view <id>` はノート閲覧、`workspace edit <id>` はノート編集です。「ノートを閲覧」は、既定のブラウザーでMarkdownを描画したページを開きます。ブラウザーで未ログインの場合は、そのページでログインしてください。ZIPから展開したEXEで使う場合は `./PersonalWorkspace-Ver.<バージョン>.exe --help` のように指定します。
 
 ## 更新
 
@@ -35,6 +37,6 @@ PowerShellでは `$env:WORKSPACE_EDITOR = 'nvim'` のように指定します。
 
 ## 通知
 
-Windowsでは `workspace test-notification` で通知を表示できるか確認します。`workspace watch` でポモドーロ完了、期限到来タスク、5分以内の予定を監視します。Ctrl+Cで終了します。同じ監視プロセス内で重複を抑止するため、常駐は1プロセスを目安にしてください。
+CLIメニューにログインすると、ポモドーロ完了、期限到来タスク、5分以内の予定を自動で監視します。通知は画面下部に表示し、Windowsではデスクトップにも表示します。Windowsの通知は `workspace test-notification` で確認できます。
 
-独自実装は同梱の `LICENSE`、依存ライブラリとRustランタイムは `THIRD-PARTY-NOTICES.md` と `licenses/` を参照してください。
+独自実装は同梱の `LICENSE`、依存ライブラリとRustランタイムは `licenses/` を参照してください。

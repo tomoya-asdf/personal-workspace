@@ -77,3 +77,86 @@ test('creates a task and opens its calendar placement form from the board', asyn
   await expect(dialog).toBeHidden();
   await expect(page.locator('.cal-event', { hasText: '回帰テスト用予定・更新' })).toHaveCount(0);
 });
+
+test('reuses categories and filters the task list, board, and calendar', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', { name: 'ログイン', exact: true }).click();
+  await page.locator('.nav-item[data-id="tasks"]').click();
+  await page.locator('[data-act="new-task"]').click();
+  const dialog = page.locator('dialog');
+  await dialog.getByLabel('タイトル').fill('カテゴリ付きタスク');
+  await dialog.getByRole('combobox', { name: 'カテゴリ', exact: true }).selectOption('custom');
+  await dialog.getByLabel('新しいカテゴリ', { exact: true }).fill('共通カテゴリ');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  const uncategorized = await page.request.post('/api/tasks', {
+    headers: { 'X-Workspace': '1' },
+    data: { title: '未分類のテストタスク' },
+  });
+  expect(uncategorized.ok()).toBeTruthy();
+  await page.locator('[data-act="refresh"]').click();
+  const categoryFilter = page.getByLabel('カテゴリで絞り込み');
+  const taskList = page.locator('#task-list');
+  await expect(taskList.getByText('未分類のテストタスク')).toBeVisible();
+  await categoryFilter.selectOption({ label: '共通カテゴリ' });
+  await expect(taskList.getByText('カテゴリ付きタスク')).toBeVisible();
+  await expect(taskList.getByText('未分類のテストタスク')).toHaveCount(0);
+  await page.locator('[data-act="board-mode"]').click();
+  await expect(page.locator('.kanban').getByText('カテゴリ付きタスク')).toBeVisible();
+  await expect(page.locator('.kanban').getByText('未分類のテストタスク')).toHaveCount(0);
+
+  await page.locator('.nav-item[data-id="calendar"]').click();
+  await page.locator('[data-act="new-event"]').first().click();
+  await dialog.getByLabel('タイトル').fill('カテゴリ付き予定');
+  await dialog.getByRole('combobox', { name: 'カテゴリ', exact: true }).selectOption({ label: '共通カテゴリ' });
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await categoryFilter.selectOption({ label: '未分類' });
+  await expect(page.locator('.cal-event', { hasText: 'カテゴリ付き予定' })).toHaveCount(0);
+  await expect(page.locator('.event-list-date').getByText('カテゴリ付き予定')).toHaveCount(0);
+  await categoryFilter.selectOption({ label: '共通カテゴリ' });
+  await expect(page.locator('.cal-event', { hasText: 'カテゴリ付き予定' })).toBeVisible();
+  await expect(page.locator('.event-list-date').getByText('カテゴリ付き予定')).toBeVisible();
+  await expect(page.locator('.calendar-tray').getByText('カテゴリ付きタスク')).toBeVisible();
+  await expect(page.locator('.calendar-tray').getByText('未分類のテストタスク')).toHaveCount(0);
+});
+
+test('filters nested note folders and renders a linked note after login', async ({ page, browser }) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', { name: 'ログイン', exact: true }).click();
+  await expect(page.locator('.nav-item[data-id="notes"]')).toBeVisible();
+  const create = async (title, folder) => {
+    const result = await page.request.post('/api/notes', {
+      headers: { 'X-Workspace': '1' },
+      data: { title, folder, content: '## ' + title + 'の本文' },
+    });
+    expect(result.ok()).toBeTruthy();
+    return (await result.json()).id;
+  };
+  const linked = await create('会議メモ', '仕事/会議');
+  await create('請求メモ', '仕事/経理');
+  await create('個人メモ', '');
+  await page.locator('.nav-item[data-id="notes"]').click();
+  await page.locator('[data-act="refresh"]').click();
+  const tree = page.getByRole('navigation', { name: 'フォルダ' });
+  await tree.getByRole('button', { name: '仕事 のサブフォルダ' }).click();
+  await tree.getByRole('button', { name: /^会議 / }).click();
+  await expect(page.locator('#note-list').getByText('会議メモ')).toBeVisible();
+  await expect(page.locator('#note-list').getByText('請求メモ')).toHaveCount(0);
+  await expect(page.locator('#note-list').getByText('個人メモ')).toHaveCount(0);
+  await expect(page.locator('.note-content').getByRole('heading', { name: '会議メモの本文' })).toBeVisible();
+
+  const visitor = await browser.newPage();
+  try {
+    await visitor.goto(new URL('/?note=' + linked, page.url()).href);
+    await visitor.getByLabel('パスワード').fill('workspace-browser-fixture');
+    await visitor.getByRole('button', { name: 'ログイン', exact: true }).click();
+    await expect(visitor.locator('.note-content').getByRole('heading', { name: '会議メモの本文' })).toBeVisible();
+    await expect(visitor.locator('[data-act="folder-select"][aria-pressed="true"]')).toHaveAttribute('data-id', '仕事/会議');
+  } finally {
+    await visitor.close();
+  }
+});

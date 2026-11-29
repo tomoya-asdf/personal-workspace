@@ -49,7 +49,7 @@ export async function migrate(db:Db){
 async function applySchema(db:Queries){
   const statements=[
     `CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK(status IN ('todo','doing','done')), priority TEXT NOT NULL CHECK(priority IN ('low','normal','high')), due_date TEXT, estimate_minutes INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL DEFAULT '', kiosk INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, all_day INTEGER NOT NULL DEFAULT 0, color TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, kiosk INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, all_day INTEGER NOT NULL DEFAULT 0, color TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, kiosk INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', folder TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, pinned INTEGER NOT NULL DEFAULT 0, kiosk INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS timer_sessions (id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, task_title TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('focus','break')), status TEXT NOT NULL CHECK(status IN ('running','paused','completed','stopped')), duration_seconds INTEGER NOT NULL, elapsed_seconds INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, segment_started_at TEXT, ended_at TEXT, active_slot INTEGER UNIQUE CHECK(active_slot IS NULL OR active_slot=1))`,
     `CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL)`,
@@ -66,6 +66,7 @@ async function applySchema(db:Queries){
   const eventColumns=await schemaColumns('events');
   if(!eventColumns.some(c=>c.name==='repeat_rule')) await db.run("ALTER TABLE events ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT 'none'");
   if(!eventColumns.some(c=>c.name==='repeat_until')) await db.run('ALTER TABLE events ADD COLUMN repeat_until TEXT');
+  if(!eventColumns.some(c=>c.name==='category')) await db.run("ALTER TABLE events ADD COLUMN category TEXT NOT NULL DEFAULT ''");
   const noteColumns=await schemaColumns('notes');
   if(!noteColumns.some(c=>c.name==='version')) await db.run('ALTER TABLE notes ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
   await db.run(`CREATE TABLE IF NOT EXISTS note_revisions (note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, version INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, folder TEXT NOT NULL, tags TEXT NOT NULL, task_id TEXT, pinned INTEGER NOT NULL, kiosk INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(note_id,version))`);

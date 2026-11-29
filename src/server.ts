@@ -56,9 +56,17 @@ async function state(){const timer=await active();return {tasks:await db.all('SE
 const tables:Record<string,string>={tasks:'tasks',events:'events',notes:'notes'};
 async function fields(table:string,b:any):Promise<Record<string,Value>>{
   const common={title:text(b.title,200,true)};
-  if(table==='tasks')return {...common,description:text(b.description,20000),status:choice(b.status,['todo','doing','done'],'todo'),priority:choice(b.priority,['low','normal','high'],'normal'),due_date:date(b.due_date),estimate_minutes:integer(b.estimate_minutes,0,100000),category:text(b.category,100),kiosk:flag(b.kiosk)};
-  if(table==='events'){const all_day=flag(b.all_day);const start_at=all_day?date(b.start_at):instant(b.start_at);const end_at=all_day?date(b.end_at):instant(b.end_at);if(!start_at||!end_at||end_at<=start_at)fail(400,'終了は開始より後にしてください（終日予定の終了日は含みません）');const repeat_rule=choice(b.repeat_rule,['none','daily','weekly','monthly','yearly'],'none'),repeat_until=repeat_rule==='none'?null:date(b.repeat_until);if(repeat_until&&repeat_until<(all_day?start_at:new Date(Date.parse(start_at)+9*3600000).toISOString().slice(0,10)))fail(400,'繰り返し終了日が開始日より前です');return {...common,start_at,end_at,all_day,repeat_rule,repeat_until,color:choice(b.color,['blue','green','purple','orange','red'],'blue'),description:text(b.description,20000),task_id:await taskId(b.task_id),kiosk:flag(b.kiosk)};}
-  return {...common,content:text(b.content,250000),folder:text(b.folder,100),tags:text(b.tags,300),task_id:await taskId(b.task_id),pinned:flag(b.pinned),kiosk:flag(b.kiosk)};
+  if(table==='notes')return {...common,content:text(b.content,250000),folder:text(b.folder,100),tags:text(b.tags,300),task_id:await taskId(b.task_id),pinned:flag(b.pinned),kiosk:flag(b.kiosk)};
+  const category:Record<string,Value>=b.category===undefined?{}:{category:text(b.category,100)};
+  if(table==='tasks')return {...common,description:text(b.description,20000),status:choice(b.status,['todo','doing','done'],'todo'),priority:choice(b.priority,['low','normal','high'],'normal'),due_date:date(b.due_date),estimate_minutes:integer(b.estimate_minutes,0,100000),...category,kiosk:flag(b.kiosk)};
+  const all_day=flag(b.all_day);
+  const start_at=all_day?date(b.start_at):instant(b.start_at);
+  const end_at=all_day?date(b.end_at):instant(b.end_at);
+  if(!start_at||!end_at||end_at<=start_at)fail(400,'終了は開始より後にしてください（終日予定の終了日は含みません）');
+  const repeat_rule=choice(b.repeat_rule,['none','daily','weekly','monthly','yearly'],'none');
+  const repeat_until=repeat_rule==='none'?null:date(b.repeat_until);
+  if(repeat_until&&repeat_until<(all_day?start_at:new Date(Date.parse(start_at)+9*3600000).toISOString().slice(0,10)))fail(400,'繰り返し終了日が開始日より前です');
+  return {...common,start_at,end_at,all_day,repeat_rule,repeat_until,color:choice(b.color,['blue','green','purple','orange','red'],'blue'),description:text(b.description,20000),task_id:await taskId(b.task_id),...category,kiosk:flag(b.kiosk)};
 }
 const loginAttempts=new AttemptLimit();
 const pairingAttempts=new AttemptLimit();
@@ -91,7 +99,7 @@ const server=createServer(async(req,res)=>{
       return json(res,{ok:true});
     }
     if(p==='/api/kiosk/pair'&&m==='POST'){const b=await body(req);if(!pairingAttempts.take(ip,20))fail(429,'登録の試行回数が多すぎます');const code=text(b.code,24,true).trim().toUpperCase();const s=token();const n=await db.run('UPDATE kiosk_devices SET token_hash=?,paired_at=?,last_seen_at=?,code_hash=NULL,code_expires_at=NULL WHERE code_hash=? AND code_expires_at>? AND revoked_at IS NULL',[hash(s),now(),now(),hash(code),now()]);if(!n)fail(400,'コードが無効または期限切れです');setCookie(res,'ws_kiosk',s,31536000);return json(res,{ok:true});}
-    if(p==='/api/kiosk/state'&&m==='GET'){const d=await kiosk(req);if(!d)fail(401,'端末登録が必要です');await db.run('UPDATE kiosk_devices SET last_seen_at=? WHERE id=?',[now(),d.id]);return json(res,{device:d,events:await db.all('SELECT id,title,start_at,end_at,all_day,color,repeat_rule,repeat_until FROM events WHERE kiosk=1 ORDER BY start_at'),tasks:await db.all("SELECT id,title,status,priority,due_date FROM tasks WHERE kiosk=1 AND status<>'done' ORDER BY due_date"),notes:await db.all('SELECT id,title,content,folder FROM notes WHERE kiosk=1 ORDER BY pinned DESC,updated_at DESC LIMIT 20'),server_now:now()});}
+    if(p==='/api/kiosk/state'&&m==='GET'){const d=await kiosk(req);if(!d)fail(401,'端末登録が必要です');await db.run('UPDATE kiosk_devices SET last_seen_at=? WHERE id=?',[now(),d.id]);return json(res,{device:d,events:await db.all('SELECT id,title,start_at,end_at,all_day,color,repeat_rule,repeat_until,category FROM events WHERE kiosk=1 ORDER BY start_at'),tasks:await db.all("SELECT id,title,status,priority,due_date,category FROM tasks WHERE kiosk=1 AND status<>'done' ORDER BY due_date"),notes:await db.all('SELECT id,title,content,folder FROM notes WHERE kiosk=1 ORDER BY pinned DESC,updated_at DESC LIMIT 20'),server_now:now()});}
     if(p==='/api/kiosk/logout'&&m==='POST'){const s=cookie(req,'ws_kiosk');if(s)await db.run('UPDATE kiosk_devices SET revoked_at=?,token_hash=NULL WHERE token_hash=?',[now(),hash(s)]);setCookie(res,'ws_kiosk','',0);return json(res,{ok:true});}
     if(!(await admin(req)))fail(401,'ログインしてください');
     if(p==='/api/logout'&&m==='POST'){await db.run('DELETE FROM sessions WHERE token_hash=?',[sessionHash(cookie(req,'ws_session'),password)]);setCookie(res,'ws_session','',0);return json(res,{ok:true});}

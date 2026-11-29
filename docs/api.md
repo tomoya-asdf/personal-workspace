@@ -17,4 +17,6 @@
 | `GET, POST /api/devices`, `DELETE /api/devices/:id` | 端末一覧、登録コード発行 `{name}`、解除 |
 | `POST /api/kiosk/pair`, `GET /api/kiosk/state`, `POST /api/kiosk/logout` | 登録 `{code}`、表示用データ、端末の解除 |
 
+タスク・予定の `category` は100文字以内で、空文字は未分類です。更新時に `category` を省略すると現在の値を保持します。Kioskでは表示対象のレコードのカテゴリを取得できます。
+
 v0.2.0からのAPIパス・主要なリクエストとレスポンスは維持しています。v0.2.1のCLIも従来のパスを利用し、`/health` のバージョン項目を必須にしません。新旧バイナリの交差接続は [テスト手順](testing.md) を参照してください。

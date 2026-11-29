@@ -2,7 +2,7 @@
 
 予定・タスク・ノート・集中時間をひとつのサーバーで管理する、単一ユーザー向けセルフホストツールです。Webと対話型CLIは同じデータを使います。外部サービスへの登録は不要です。
 
-- 予定と繰り返し、タスクのカンバンとカレンダー配置
+- 予定と繰り返し、タスクのカンバンとカレンダー配置、共有カテゴリ
 - Markdown・リッチテキスト、表・Mermaid・数式、添付、履歴の復元
 - ポモドーロ、Windows通知、閲覧専用のKiosk、JSON・ICS出力
 
@@ -50,7 +50,9 @@ node --env-file=.env --experimental-strip-types src/server.ts
 
 ## WebとKiosk
 
-左メニューから予定・タスク・ノート・ポモドーロを操作します。タスクをカレンダーの日付へドロップすると、予定の編集画面が開きます。Kiosk管理画面で端末登録コードを発行し、表示端末の `/kiosk` に10分以内に入力します。各レコードの「Kioskに表示する」で共有範囲を指定します。端末には専用ブラウザプロファイルを使い、管理者としてのログインは管理端末で行ってください。
+左メニューから予定・タスク・ノート・ポモドーロを操作します。予定とタスクの登録時には、保存済みカテゴリを選ぶか、新しいカテゴリを入力します。ホーム、カレンダー、タスク、集中タイマー、Kioskでカテゴリを絞り込めます。ノートは `仕事/会議` のように `/` 区切りでフォルダを指定し、ツリーから一覧を絞り込めます。
+
+タスクをカレンダーの日付へドロップすると、予定の編集画面が開きます。Kiosk管理画面で端末登録コードを発行し、表示端末の `/kiosk` に10分以内に入力します。各レコードの「Kioskに表示する」で共有範囲を指定します。端末には専用ブラウザプロファイルを使い、管理者としてのログインは管理端末で行ってください。
 
 ## Rust CLI
 
@@ -63,20 +65,20 @@ workspace --url http://127.0.0.1:8080 menu
 
 | コマンド | 動作 |
 | --- | --- |
-| `menu`（既定） | 矢印キーとEnterでタスク・予定・ノート・タイマー・端末・エクスポートを操作 |
+| `menu`（既定） | カレンダー・タスク・ノート・タイマー・端末・エクスポートを操作 |
 | `tasks` / `calendar` / `notes` | 一覧を表示 |
-| `edit <id>` | 外部エディタでノートを編集 |
-| `timer` / `watch` | タイマー操作 / 通知監視 |
+| `view <id>` / `edit <id>` | ブラウザーでノートを閲覧 / 外部エディタで編集 |
+| `timer` | ポモドーロの操作画面を開く |
 | `test-notification` | Windows通知・端末ベルの確認 |
 | `update` | GitHub Releasesの更新確認 |
 
-`WORKSPACE_EDITOR` に Vim、Neovim、Emacs、VS Codeの実行ファイルを指定できます。VS Codeでは `WORKSPACE_EDITOR_ARGS=--wait` を設定します。Windows通知は `workspace watch` を起動し続けます。検証用コマンド、ランタイム、編集の復旧手順は [CLI README](cli/README.md) を参照してください。
+CLIメニューを開いている間、通知をバックグラウンドで監視します。各操作画面で `q` を押すとメニューに戻ります。`WORKSPACE_EDITOR` に Vim、Neovim、Emacs、VS Codeの実行ファイルを指定できます。設定・操作・編集の復旧手順は [CLI README](cli/README.md) を参照してください。
 
 ## 更新と運用
 
 - 保存先はComposeの `workspace_db` ボリューム、またはSQLiteのDBファイルです。添付本体もDBに保存します。更新前に完全バックアップを取り、同じ保存先で新しい版を起動します。v0.2.1に更新した後は再ログインしてください。[バックアップ・復元](docs/migration.md)
 - 起動しない場合は `docker compose ps`、`docker compose logs app db`、`/health` の順に確認します。以前のDBパスワードを変更する場合は、PostgreSQL側のロールも更新してください。[トラブルシューティング](docs/migration.md)
-- 別端末から使うときはHTTPSを設定し、`COOKIE_SECURE=true` を指定してください。PostgreSQLはCompose内で接続します。[セキュリティ設計](docs/security.md)
+- 別端末から使うときはHTTPSを設定し、`COOKIE_SECURE=true` を指定してください。PostgreSQLはCompose内で接続します。
 - 添付は1ファイル10 MiBまで。Kioskは選択した項目を閲覧できます。予定の繰り返しはシリーズ単位です。CLIの時刻入力は日本時間です。
 
 ## 開発
@@ -95,4 +97,4 @@ cargo test --manifest-path cli/Cargo.toml --locked
 
 今後はARM64実機の検証、Windows通知の対応環境確認、配布物の来歴証明を進めます。
 
-独自実装は [MIT License](LICENSE) です。配布に含まれる依存ライブラリと素材は [第三者ライセンス](THIRD-PARTY-NOTICES.md) を参照してください。
+独自実装は [MIT License](LICENSE) です。依存ライブラリのライセンスは配布物の `licenses/` に同梱します。

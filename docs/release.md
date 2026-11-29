@@ -22,8 +22,8 @@ git tag -a v0.2.2 -m "Release v0.2.2"
 git push origin v0.2.2
 ```
 
-バージョンはSemVerで管理します。Web表示と `/health` はnpmのバージョン、CLIはCargoのバージョンを参照します。タグ、両方のマニフェストとロックファイル、READMEとCHANGELOGを揃えます。
+バージョンはSemVerで管理します。Web表示と `/health` はnpmのバージョン、CLIはCargoのバージョンを参照します。タグ、両方のマニフェストとロックファイル、READMEを揃えます。
 
-タグではRustのビルド・テスト、起動、依存監査、ライセンスとバージョンを確認します。Windows x64とLinux x64のビルド成果物にライセンス文書、SHA-256、CHANGELOGの該当節を添えてDraftを作成します。Draftを展開して文書・ハッシュ・実機スモークを確認した後、GitHub画面で公開します。ARM64は検証待ちです。
+タグではRustのビルド・テスト、起動、依存監査、ライセンスとバージョンを確認します。Windows x64とLinux x64のビルド成果物にライセンス文書とSHA-256を添えてDraftを作成し、GitHubでリリースノートを自動生成します。Draftを展開して文書・ハッシュ・実機スモークを確認した後、GitHub画面で公開します。ARM64は検証待ちです。
 
 WebのCycloneDX SBOMは `full` を有効にした実行の成果物に生成します。CLIの標準形式SBOMとArtifact Attestationsは今後の対象です。

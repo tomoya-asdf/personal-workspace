@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use reqwest::{blocking::Client, StatusCode};
 use serde::Deserialize;
-use std::{process::Command, time::Duration};
+use std::time::Duration;
 
 const PAGE: &str = "https://github.com/tomoya-asdf/personal-workspace/releases";
 const LATEST: &str = "https://api.github.com/repos/tomoya-asdf/personal-workspace/releases/latest";
@@ -48,14 +48,7 @@ pub fn check() -> Result<()> {
     };
     println!("{url}");
     if super::boolean("ブラウザーで開きますか", true)? {
-        #[cfg(windows)]
-        let program = "explorer.exe";
-        #[cfg(not(windows))]
-        let program = "xdg-open";
-        Command::new(program)
-            .arg(url)
-            .spawn()
-            .context("ブラウザーを開けません")?;
+        super::open_browser(&url)?;
     }
     Ok(())
 }
