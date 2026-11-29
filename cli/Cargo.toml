@@ -1,6 +1,6 @@
 [package]
 name = "workspace-cli"
-version = "0.2.1"
+version = "0.2.2"
 license = "MIT"
 publish = false
 edition = "2021"
@@ -12,12 +12,20 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 dialoguer = "0.11"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shell-words = "1"
 tempfile = "3"
+unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "=0.8.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

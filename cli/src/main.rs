@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password, Select};
 use reqwest::{
     blocking::{Client, Response},
+    cookie::{CookieStore, Jar},
     Method, Url,
 };
 use serde_json::{json, Value};
@@ -15,9 +16,18 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::Command,
+    sync::Arc,
     thread,
     time::Duration as Wait,
 };
+
+mod profile;
+mod ui;
+mod update;
+
+use profile::Profile;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 
 #[derive(Parser)]
 #[command(
@@ -26,8 +36,9 @@ use std::{
     about = "Personal Workspace 対話型クライアント"
 )]
 struct Args {
-    #[arg(long, env = "WORKSPACE_URL", default_value = "http://127.0.0.1:8080")]
-    url: String,
+    /// 接続先URL。省略時は保存済みURL、WORKSPACE_URLの順で参照
+    #[arg(long)]
+    url: Option<String>,
     #[command(subcommand)]
     command: Option<Action>,
 }
@@ -39,8 +50,12 @@ enum Action {
     Calendar,
     Notes,
     Timer,
-    Edit { id: String },
+    Edit {
+        id: String,
+    },
     TestNotification,
+    /// GitHub Releases で新しいバージョンを確認
+    Update,
 }
 #[derive(Debug)]
 struct ApiStatus(reqwest::StatusCode);
@@ -60,10 +75,11 @@ fn unauthorized(error: &anyhow::Error) -> bool {
 struct Api {
     base: Url,
     client: Client,
+    cookies: Arc<Jar>,
 }
 impl Api {
-    fn connect(url: &str) -> Result<Self> {
-        let mut base = Url::parse(url)?;
+    fn new(url: &str) -> Result<Self> {
+        let mut base = Url::parse(url.trim()).context("接続先URLが無効です")?;
         if !matches!(base.scheme(), "http" | "https")
             || base.host_str().is_none()
             || !base.username().is_empty()
@@ -79,17 +95,30 @@ impl Api {
             bail!("別端末への接続はHTTPSを使用してください");
         }
         base.set_path("/");
+        let cookies = Arc::new(Jar::default());
         let client = Client::builder()
-            .cookie_store(true)
+            .cookie_provider(cookies.clone())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Wait::from_secs(20))
             .build()?;
-        let api = Self { base, client };
-        let password = Password::with_theme(&ColorfulTheme::default())
-            .with_prompt("Workspace パスワード")
-            .interact()?;
-        api.call(Method::POST, "login", Some(json!({"password":password})))?;
-        Ok(api)
+        Ok(Self {
+            base,
+            client,
+            cookies,
+        })
+    }
+    fn set_session(&self, value: &str, attributes: &str) {
+        self.cookies.add_cookie_str(
+            &format!("ws_session={value}; Path=/{attributes}"),
+            &self.base,
+        );
+    }
+    fn session_token(&self) -> Option<String> {
+        let cookies = self.cookies.cookies(&self.base)?;
+        cookies.to_str().ok()?.split(';').find_map(|cookie| {
+            let token = cookie.trim().strip_prefix("ws_session=")?;
+            profile::valid_token(token).then(|| token.to_owned())
+        })
     }
     fn endpoint(&self, path: &str) -> Result<Url> {
         Ok(self.base.join(&format!("api/{path}"))?)
@@ -131,8 +160,8 @@ impl Api {
     fn delete(&self, path: &str) -> Result<Value> {
         self.call(Method::DELETE, path, None)
     }
-    fn logout(&self) {
-        let _ = self.post("logout", json!({}));
+    fn logout(&self) -> Result<()> {
+        self.post("logout", json!({})).map(|_| ())
     }
     fn upload(&self, nid: &str, path: &Path) -> Result<Value> {
         let filename = path
@@ -164,6 +193,87 @@ impl Api {
         Self::decode(r)
     }
 }
+
+struct Connection {
+    api: Api,
+    remembered: bool,
+}
+
+fn load_setting<T>(result: Result<Option<T>>) -> Option<T> {
+    result.unwrap_or_else(|err| {
+        eprintln!("保存済みの設定を読み込めません: {err:#}");
+        None
+    })
+}
+
+fn sign_in(url: &str, profile: Option<&Profile>, interactive: bool) -> Result<Connection> {
+    let api = Api::new(url)?;
+    let mut remembered = false;
+    let cached = profile.and_then(|p| load_setting(p.session(&api.base, Utc::now().timestamp())));
+    if let Some(token) = cached {
+        let secure = if api.base.scheme() == "https" {
+            "; Secure"
+        } else {
+            ""
+        };
+        api.set_session(&token, secure);
+        match api.get("devices") {
+            Ok(_) => remembered = true,
+            Err(err) if unauthorized(&err) => api.set_session("", "; Max-Age=0"),
+            Err(err) => return Err(err),
+        }
+    }
+    if !remembered {
+        if interactive {
+            println!("接続先 {}", api.base);
+        }
+        let password = Password::with_theme(&ColorfulTheme::default())
+            .with_prompt("Workspace パスワード")
+            .interact()?;
+        api.post("login", json!({"password": password}))?;
+        if api.session_token().is_none() {
+            bail!("ログインセッションを取得できません。接続先URLを確認してください");
+        }
+    }
+    let mut connection = Connection { api, remembered };
+    if let Some(profile) = profile.filter(|_| interactive) {
+        if let Err(err) = remember_settings(&mut connection, profile) {
+            if !connection.remembered {
+                let _ = connection.api.logout();
+            }
+            return Err(err);
+        }
+    }
+    Ok(connection)
+}
+
+fn remember_settings(connection: &mut Connection, profile: &Profile) -> Result<()> {
+    let api = &connection.api;
+    let stored = load_setting(profile.server());
+    if stored.as_deref() != Some(api.base.as_str())
+        && boolean("このURLを次回の接続先として保存しますか", true)?
+    {
+        if let Err(err) = profile.save_server(&api.base) {
+            eprintln!("接続先を保存できません: {err:#}");
+        }
+    }
+    if !connection.remembered {
+        let question = format!(
+            "この端末でログインを{}日間保持しますか",
+            profile::SESSION_DAYS
+        );
+        if boolean(&question, false)? {
+            if let Some(token) = api.session_token() {
+                match profile.save_session(&api.base, &token, Utc::now().timestamp()) {
+                    Ok(()) => connection.remembered = true,
+                    Err(err) => eprintln!("ログインを保持できません: {err:#}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -190,6 +300,13 @@ fn input(prompt: &str, default: &str) -> Result<String> {
         .allow_empty(true)
         .with_initial_text(default.to_string());
     Ok(p.interact_text()?)
+}
+
+fn prompt_url(default: &str) -> Result<String> {
+    Ok(Input::<String>::with_theme(&ColorfulTheme::default())
+        .with_prompt("接続先URL")
+        .default(default.to_owned())
+        .interact_text()?)
 }
 fn choose_row<'a>(prompt: &str, items: &'a [Value]) -> Result<Option<&'a Value>> {
     if items.is_empty() {
@@ -814,21 +931,37 @@ fn watch(api: &Api) -> Result<()> {
         thread::sleep(Wait::from_secs(5));
     }
 }
-fn menu(api: &Api) -> Result<()> {
+enum MenuExit {
+    Close,
+    Switch(String),
+    SignOut,
+}
+
+fn menu(api: &Api) -> Result<MenuExit> {
+    const ITEMS: &[ui::Item<'_>] = &[
+        ("タスク", "一覧・追加・進捗管理"),
+        ("カレンダー", "予定と繰り返しの管理"),
+        ("ノート", "閲覧・外部エディタで編集"),
+        ("ポモドーロ", "集中・休憩タイマー"),
+        ("通知監視", "Ctrl+C で停止"),
+        ("JSON エクスポート", "予定・タスク・ノートを書き出し"),
+        ("Kiosk 端末", "端末一覧と登録コード"),
+        ("接続先を変更", "別のサーバーでログイン"),
+        ("アップデートを確認", "GitHub Releases"),
+        ("ログアウト", "この接続先のログイン保持を解除"),
+        ("終了", "ウィンドウを閉じる"),
+    ];
+    let mut selected = 0;
+    let mut status = None;
     loop {
-        let result = match pick(
-            "Personal Workspace",
-            &[
-                "タスク",
-                "カレンダー",
-                "ノート（外部エディタ）",
-                "ポモドーロ",
-                "通知監視（Ctrl+Cで終了）",
-                "JSONエクスポート",
-                "Kiosk端末",
-                "終了",
-            ],
-        )? {
+        let detail = status
+            .take()
+            .unwrap_or_else(|| format!("接続先  {}", api.base));
+        let Some(choice) = ui::dashboard(&detail, ITEMS, selected)? else {
+            return Ok(MenuExit::Close);
+        };
+        selected = choice;
+        let result = match choice {
             0 => tasks(api),
             1 => calendar(api),
             2 => notes(api),
@@ -840,7 +973,7 @@ fn menu(api: &Api) -> Result<()> {
                     return Ok(());
                 }
                 fs::write(path, serde_json::to_string_pretty(&api.get("export")?)?)?;
-                println!("出力しました（添付本体はDBバックアップ対象）");
+                status = Some("出力しました（添付本体はDBバックアップ対象）".into());
                 Ok(())
             })(),
             6 => (|| {
@@ -851,29 +984,97 @@ fn menu(api: &Api) -> Result<()> {
                 if boolean("登録コード発行", false)? {
                     let r = api.post("devices", json!({"name":required("端末名","")?}))?;
                     println!("コード: {}（10分有効）", val(&r, "code"));
+                    pick("確認後に Enter", &["メニューに戻る"])?;
                 }
                 Ok(())
             })(),
-            _ => return Ok(()),
+            7 => {
+                let url = prompt_url(api.base.as_str())?;
+                if url.trim() != api.base.as_str() {
+                    return Ok(MenuExit::Switch(url));
+                }
+                Ok(())
+            }
+            8 => (|| {
+                update::check()?;
+                pick("確認後に Enter", &["メニューに戻る"])?;
+                Ok(())
+            })(),
+            9 => return Ok(MenuExit::SignOut),
+            _ => return Ok(MenuExit::Close),
         };
         if let Err(e) = result {
             if unauthorized(&e) {
                 return Err(e).context("CLIを再起動してログインしてください");
             }
-            eprintln!("エラー: {e:#}");
+            status = Some(format!("エラー  {e:#}"));
         }
     }
 }
+
+fn run_menu(url: Option<String>, profile: Option<&Profile>) -> Result<()> {
+    println!("{}", ui::TITLE);
+    let mut url = configured_url(url, profile);
+    loop {
+        let target = match url.take() {
+            Some(url) => url,
+            None => prompt_url(DEFAULT_URL)?,
+        };
+        let connection = match sign_in(&target, profile, true) {
+            Ok(connection) => connection,
+            Err(err) => {
+                eprintln!("接続できません: {err:#}");
+                if !boolean("接続先を確認してもう一度試しますか", true)? {
+                    return Ok(());
+                }
+                url = Some(prompt_url(&target)?);
+                continue;
+            }
+        };
+        let api = &connection.api;
+        let result = menu(api);
+        if matches!(result, Ok(MenuExit::SignOut)) {
+            let revoke = api.logout();
+            if let Some(profile) = profile {
+                profile.forget_session(&api.base)?;
+            }
+            return revoke;
+        }
+        if !connection.remembered {
+            let _ = api.logout();
+        }
+        match result? {
+            MenuExit::Close => return Ok(()),
+            MenuExit::Switch(next) => url = Some(next),
+            MenuExit::SignOut => unreachable!(),
+        }
+    }
+}
+
+fn configured_url(url: Option<String>, profile: Option<&Profile>) -> Option<String> {
+    url.or_else(|| profile.and_then(|p| load_setting(p.server())))
+        .or_else(|| env::var("WORKSPACE_URL").ok())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    if matches!(&args.command, Some(Action::TestNotification)) {
-        notify("Personal Workspace", "通知テスト");
-        return Ok(());
+    let profile = Profile::discover();
+    let profile = profile.as_ref();
+    let command = args.command.unwrap_or(Action::Menu);
+    match command {
+        Action::Menu => return run_menu(args.url, profile),
+        Action::Update => return update::check(),
+        Action::TestNotification => {
+            notify("Personal Workspace", "通知テスト");
+            return Ok(());
+        }
+        _ => {}
     }
-    let api = Api::connect(&args.url)?;
-    let result = (|| match args.command.unwrap_or(Action::Menu) {
-        Action::Menu => menu(&api),
-        Action::Watch => watch(&api),
+    let url = configured_url(args.url, profile);
+    let connection = sign_in(url.as_deref().unwrap_or(DEFAULT_URL), profile, false)?;
+    let api = &connection.api;
+    let result = (|| match command {
+        Action::Watch => watch(api),
         Action::Tasks => {
             print_list(&api.state()?, "tasks");
             Ok(())
@@ -886,18 +1087,20 @@ fn main() -> Result<()> {
             print_list(&api.state()?, "notes");
             Ok(())
         }
-        Action::Timer => timer(&api),
+        Action::Timer => timer(api),
         Action::Edit { id } => {
             let state = api.state()?;
             let n = rows(&state, "notes")
                 .iter()
                 .find(|n| val(n, "id") == id)
                 .ok_or_else(|| anyhow!("ノートがありません"))?;
-            edit_file(&api, n)
+            edit_file(api, n)
         }
-        Action::TestNotification => Ok(()),
+        Action::Menu | Action::Update | Action::TestNotification => unreachable!(),
     })();
-    api.logout();
+    if !connection.remembered {
+        let _ = api.logout();
+    }
     result
 }
 

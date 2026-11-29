@@ -4,17 +4,23 @@ Personal WorkspaceのWebサーバーに接続する対話型CLIです。
 
 ## インストール
 
-[GitHub Releases](https://github.com/tomoya-asdf/personal-workspace/releases) から `workspace-<タグ>-windows-x64.zip` または `workspace-<タグ>-linux-x64.tar.gz` と `SHA256SUMS.txt` を取得します。PowerShellでは `Get-FileHash -Algorithm SHA256 <ZIP>` を実行して該当行と照合します。Linuxでは `sha256sum -c --ignore-missing SHA256SUMS.txt` を使えます。展開した `workspace.exe` または `workspace` を実行してください。Windowsの発行対象はx64です。Linux x64はUbuntu 22.04のGNUターゲットでビルドします。WindowsとLinuxのARM64は対応環境の検証待ちです。
+[GitHub Releases](https://github.com/tomoya-asdf/personal-workspace/releases) から `workspace-<タグ>-windows-x64.zip` または `workspace-<タグ>-linux-x64.tar.gz` と `SHA256SUMS.txt` を取得します。PowerShellでは `Get-FileHash -Algorithm SHA256 <ZIP>` を実行して該当行と照合します。Linuxでは `sha256sum -c --ignore-missing SHA256SUMS.txt` を使えます。Windowsでは展開した `PersonalWorkspace-Ver.<バージョン>.exe` をダブルクリックします。Linuxでは `workspace` を実行します。Windowsの発行対象はx64です。Linux x64はUbuntu 22.04のGNUターゲットでビルドします。WindowsとLinuxのARM64は対応環境の検証待ちです。
 
 WindowsのMSVC版で `VCRUNTIME140.dll` などが見つからない場合は、[Microsoft Visual C++ v14再頒布可能パッケージ x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) を導入してください。配布物のWindowsクリーン環境での動作確認は [テスト手順](https://github.com/tomoya-asdf/personal-workspace/blob/main/docs/testing.md) を参照してください。
 
-ソースから導入する場合は、リポジトリのルートで `cargo install --path cli --locked` を実行します。
+ソースから導入する場合は、リポジトリのルートで `cargo install --path cli --locked` を実行します。Windowsでバージョン付きEXEを作るには `./cli/build-windows.ps1` を実行します。
 
 ## 操作
 
-`workspace --url http://127.0.0.1:8080` を実行し、プロンプトで `APP_PASSWORD` を入力します。URLは `WORKSPACE_URL` でも指定できます。別端末のサーバーにはHTTPSで接続してください。
+初回は接続先URLと `APP_PASSWORD` を入力します。ログイン後に、URLを次回も使うか、ログインをこの端末で7日間保持するかを選びます。VPSにはブラウザーで開くHTTPS URLを指定します。
 
-矢印キーで選択しEnterで確定します。メニューからタスク、予定、ノート、ポモドーロ、通知、JSON出力、Kiosk登録コードを操作できます。操作可能なサブコマンドは `workspace --help` で確認できます。例として `workspace tasks` はタスク一覧、`workspace edit <id>` はノート編集です。
+メインメニューはマウス、または矢印キーとEnterで操作できます。「接続先を変更」で別のURLに接続し、「ログアウト」で現在の接続先のログイン保持を解除できます。CLIからURLを指定する場合は `workspace --url <URL>` を使います。省略時は保存済みURL、`WORKSPACE_URL` の順に参照します。
+
+操作可能なサブコマンドは `workspace --help` で確認できます。`workspace tasks` はタスク一覧、`workspace edit <id>` はノート編集です。ZIPから展開したEXEで使う場合は `./PersonalWorkspace-Ver.<バージョン>.exe --help` のように指定します。
+
+## 更新
+
+「アップデートを確認」または `workspace update` で、公開済みの最新版を確認してGitHubの配布ページを開けます。ZIPを展開し、新しいEXEを起動します。接続先と有効なログインセッションはWindowsでは `%LOCALAPPDATA%\PersonalWorkspace` に保存されるため、新しいEXEでも利用できます。
 
 ## 外部エディタ
 

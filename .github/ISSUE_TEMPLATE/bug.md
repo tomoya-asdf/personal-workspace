@@ -11,4 +11,4 @@ about: 再現できる不具合を報告する
 
 Workspaceのバージョン、OS、ブラウザ、DBの種類を記載してください。
 
-ログや画面はダミーデータで作成し、認証情報を除いてください。セキュリティの問題は [SECURITY.md](../../SECURITY.md) の方法で報告してください。
+ログや画面はダミーデータで作成し、認証情報を除いてください。セキュリティの問題は [GitHubの非公開報告](https://github.com/tomoya-asdf/personal-workspace/security/advisories/new) を利用してください。

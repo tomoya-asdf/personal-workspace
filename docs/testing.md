@@ -11,7 +11,7 @@
 
 ## 配布前の手動確認
 
-1. RustとVisual Studio Build ToolsのないWindows x64でZIPを展開し、`workspace.exe --version` と `--help` を実行します。DLL不足時はMicrosoftのランタイムを導入し、必要になったDLLと条件を記録します。
+1. RustとVisual Studio Build ToolsのないWindows x64でZIPを展開します。`PersonalWorkspace-Ver.<バージョン>.exe` のアイコンと、`--version`、`--help` で起動できることを確認します。DLL不足時はMicrosoftのランタイムを導入し、必要になったDLLと条件を記録します。
 2. 使い捨てのサーバーへCLIからログインし、メニューで操作後にWebへ反映されるか確認します。v0.2.0 CLI ↔ v0.2.1サーバー、v0.2.1 CLI ↔ v0.2.0サーバーの両方で確認します。
 3. 外部エディタでノートを保存します。CLIで開いたままWebで先に更新した際に、CLIが競合を表示し一時ファイルに変更を残すことを確認します。
 4. Windowsの通知設定で許可し、`workspace test-notification` を実行します。次に `workspace watch` で短いタイマー、期限タスク、近日の予定を確認し、同一監視内の重複を確認します。
