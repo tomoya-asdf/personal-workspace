@@ -1,14 +1,16 @@
 import type { Db } from './connection.ts';
 import { applySchema } from './migrations/001-initial.ts';
 import { addNoteTrash } from './migrations/002-note-trash.ts';
+import { addProjectPlanning } from './migrations/003-project-planning.ts';
 
 const migrations = [
   {version:1, name:'initial schema', up:applySchema},
   {version:2, name:'note trash', up:addNoteTrash},
+  {version:3, name:'project and task planning', up:addProjectPlanning},
 ];
 
 export async function migrate(db:Db) {
-  await db.migrate(async transaction=>{
+  await db.transaction(async transaction=>{
     await transaction.run('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)');
     const applied=await transaction.all<{version:number;name:string}>('SELECT version,name FROM schema_migrations ORDER BY version');
     for(const [index,migration] of applied.entries()){

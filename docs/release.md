@@ -10,16 +10,16 @@
 
 ## WindowsのEXEを取得
 
-mainへのPush後、GitHubの **Actions → Verify → 対象の実行 → Artifacts** から `workspace-windows-x64` をダウンロードします。Windowsのビルドと起動確認が通れば、WebやComposeの結果を待たずに成果物が作られます。ZIPには `PersonalWorkspace-Ver.0.2.3.exe` の形式でEXEが入ります。同じファイルはWindows上で `./cli/build-windows.ps1` を実行して作れます。
+mainへのPush後、GitHubの **Actions → Verify → 対象の実行 → Artifacts** から `workspace-windows-x64` をダウンロードします。Windowsのビルドと起動確認が通れば、WebやComposeの結果を待たずに成果物が作られます。v0.2.4のZIPには `PersonalWorkspace-Ver.0.2.4.exe` が入ります。同じファイルはWindows上で `./cli/build-windows.ps1` を実行して作れます。
 
 通常のPushとPRでは、WebのビルドとSQLiteテスト、CLIのビルドと起動確認を実行します。ブラウザ、PostgreSQL、Compose、依存監査まで確認する場合は、**Actions → Verify → Run workflow** で `full` を有効にします。
 
 ## タグからDraftを作成
 
 ```sh
-npm run check:version -- v0.2.3
-git tag -a v0.2.3 -m "Release v0.2.3"
-git push origin v0.2.3
+npm run check:version -- v0.2.4
+git tag -a v0.2.4 -m "Release v0.2.4"
+git push origin v0.2.4
 ```
 
 バージョンはSemVerで管理します。Web表示と `/health` はnpmのバージョン、CLIはCargoのバージョンを参照します。タグ、両方のマニフェストとロックファイル、READMEを揃えます。

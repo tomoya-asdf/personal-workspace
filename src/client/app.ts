@@ -1,11 +1,21 @@
 import { occurrences } from './recurrence.js';
 import { loadVendor, vendor, type RichEditor } from './enhancements.js';
-import type { Attachment, Device, DisplayEvent, DisplayTask, KioskState, NoteRevision, Task, TrashedNote, UploadedAttachment, WorkspaceState } from '../shared/models.js';
+import type { Attachment, Device, DisplayEvent, DisplayTask, EffortReport, KioskState, NoteRevision, Task, TrashedNote, UploadedAttachment, WorkspaceState } from '../shared/models.js';
 import { api, ApiError, errorMessage, upload } from './api.js';
 import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
 import { download, exportIcs } from './export.js';
 import { markdown } from './notes/markdown.js';
 import { folderPath, inFolder, renderNotes, renderTrash } from './notes/view.js';
+import { projectForm, projectPicker, renderProjects } from './project-view.js';
+import { checklistRow, seriesForm, seriesHistory, seriesPanel, taskPlanningFields, taskPlanningInput } from './task-planning.js';
+
+const emptyState=():WorkspaceState=>({projects:[],task_series:[],tasks:[],events:[],notes:[],timer:null,history:[],server_now:''});
+const todayInTokyo=()=>new Date(Date.now()+9*3600000).toISOString().slice(0,10);
+let selectedProject='';
+let effortPeriod:'week'|'month'='week';
+let effortDate=todayInTokyo();
+let report:EffortReport|null=null;
+let effortRequest=0;
 const app=document.querySelector<HTMLDivElement>('#app')!, dialog=document.querySelector<HTMLDialogElement>('#editor')!, toast=document.querySelector<HTMLDivElement>('#toast')!;
 const kioskMode=location.pathname==='/kiosk';
 const linkedNote=kioskMode?'':new URLSearchParams(location.search).get('note')||'';
@@ -17,11 +27,11 @@ let noteFolder:string|null=null;
 let pendingNote=linkedNote;
 let missingNote=false;
 let rich:RichEditor|undefined;let dragging=false;let boardMode=false;let calendarTrayOpen=true;
-let state:WorkspaceState={tasks:[],events:[],notes:[],timer:null,history:[],server_now:''}, view=linkedNote?'notes':'home', selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId='', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
+let state=emptyState(), view=linkedNote?'notes':'home', selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId='', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
 const statusNames:Record<string,string>={todo:'未着手',doing:'進行中',done:'完了'};
 const priorityNames:Record<string,string>={low:'低',normal:'普通',high:'高'};
-const names:Record<string,string>={home:'ホーム',calendar:'カレンダー',tasks:'タスク',notes:'ノート',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
-const glyph:Record<string,string>={home:'⌂',calendar:'▦',tasks:'☑',notes:'▤',focus:'◷',kiosk:'▣',settings:'⚙'};
+const names:Record<string,string>={home:'ホーム',projects:'プロジェクト',calendar:'カレンダー',tasks:'タスク',notes:'ノート',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
+const glyph:Record<string,string>={home:'⌂',projects:'◫',calendar:'▦',tasks:'☑',notes:'▤',focus:'◷',kiosk:'▣',settings:'⚙'};
 const colorClass=(v:DisplayEvent['color'])=>['blue','green','purple','orange','red'].includes(v)?v:'blue';
 const fmt=(s:number)=>`${String(Math.floor(s/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`;
 const duration=(s:number)=>`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`;
@@ -31,7 +41,7 @@ let trashedNotes:TrashedNote[]|null=null;
 let trashRequest=0;
 let version='';
 function logoutView(){
-  authenticated=false;kioskState=null;closeTrash();state={tasks:[],events:[],notes:[],timer:null,history:[],server_now:''};
+  authenticated=false;kioskState=null;closeTrash();state=emptyState();report=null;selectedProject='';effortRequest++;
   app.innerHTML=`<main class="login"><div class="login-card">
     <header class="login-header"><img class="login-mark" src="/icon.svg" alt="" width="48" height="48"><div>
       <h1>${kioskMode?'端末を登録':'Personal Workspace'}</h1>${version?`<small>v${esc(version)}</small>`:''}
@@ -58,14 +68,17 @@ async function refresh(render=true){
     const next=await api<WorkspaceState>('/state');
     if(seq!==requestSeq)return;
     const changed=!render&&(!authenticated||day(new Date(state.server_now))!==day(new Date(next.server_now))
-      ||JSON.stringify([state.tasks,state.events,state.notes,state.history,state.timer?.id,state.timer?.status])
-      !==JSON.stringify([next.tasks,next.events,next.notes,next.history,next.timer?.id,next.timer?.status]));
+      ||JSON.stringify([state.tasks,state.events,state.notes,state.history,state.projects,state.task_series,state.timer?.id,state.timer?.status])
+      !==JSON.stringify([next.tasks,next.events,next.notes,next.history,next.projects,next.task_series,next.timer?.id,next.timer?.status]));
     state=next;
     authenticated=true;
     openLinkedNote();
     timerOffset=Date.parse(next.server_now)-Date.now();
     lastSync=Date.now();
-    if(!dialog.open&&(render||changed))renderApp();
+    if(!dialog.open&&(render||changed)){
+      renderApp();
+      if(view==='projects')await loadEffort();
+    }
   }catch(e){
     if(seq!==requestSeq)return;
     if(e instanceof ApiError&&e.status===401){
@@ -91,7 +104,16 @@ async function loadTrash(){
   renderApp();
 }
 
-function renderApp(){if(!authenticated)return;if(kioskMode){renderKiosk();void vendor?.enhance(app);return;}const pages:Record<string,()=>string>={home:home,calendar:calendar,tasks:tasks,notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders}),focus:focus,kiosk:devicePage,settings:settings};app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k=>`<button class="nav-item ${view===k?'selected':''}" ${view===k?'aria-current="page"':''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`;updateClock();void vendor?.enhance(app);}
+async function loadEffort(){
+  const request=++effortRequest;
+  const params=new URLSearchParams({period:effortPeriod,date:effortDate});
+  const result=await api<EffortReport>('/effort?'+params);
+  if(request!==effortRequest||!authenticated||view!=='projects')return;
+  report=result;
+  if(!dialog.open)renderApp();
+}
+
+function renderApp(){if(!authenticated)return;if(kioskMode){renderKiosk();void vendor?.enhance(app);return;}const pages:Record<string,()=>string>={home:home,projects:()=>renderProjects(state,selectedProject,report,effortPeriod,effortDate),calendar:calendar,tasks:tasks,notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders}),focus:focus,kiosk:devicePage,settings:settings};app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k=>`<button class="nav-item ${view===k?'selected':''}" ${view===k?'aria-current="page"':''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`;updateClock();void vendor?.enhance(app);}
 function categoryOptions(records:{category:string}[]){
   return [...new Set(records.map(r=>String(r.category??'')).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ja'));
 }
@@ -119,10 +141,14 @@ function dayEvents(d:string,events:DisplayEvent[]=state.events){
 }
 function eventOn(e:DisplayEvent,d:string){if(e.all_day)return e.start_at<=d&&d<e.end_at;const start=fromDay(d);const end=new Date(start);end.setDate(end.getDate()+1);return Date.parse(e.start_at)<end.getTime()&&Date.parse(e.end_at)>start.getTime();}
 function eventRow(e:DisplayEvent,edit=true){return `<div class="event-row ${colorClass(e.color)}"><div class="event-time">${e.all_day?'終日':esc(localTime(e.start_at))}</div><div class="grow"><strong>${esc(e.title)}</strong><small>${e.all_day?'':esc(localTime(e.start_at))+' – '+esc(localTime(e.end_at))+' ・ '}${esc(e.category||'未分類')}</small></div>${edit?button('編集','edit-event',e.id,'ghost'):''}</div>`;}
-function taskRow(t:Task|DisplayTask,edit=true){return `<div class="task-row" ${edit?`draggable="true" data-task="${esc(t.id)}"`:""}><button class="check ${t.status==='done'?'checked':''}" data-act="${edit?'toggle-task':''}" data-id="${esc(t.id)}" ${edit?'':'disabled'} aria-label="完了切替">${t.status==='done'?'✓':''}</button><div class="grow"><strong class="${t.status==='done'?'strike':''}">${esc(t.title)}</strong><small>${esc(t.category||'未分類')}${t.due_date?' ・ '+esc(t.due_date):''} ${'kiosk' in t&&t.kiosk?' ・ Kiosk':''}${edit&&'estimate_minutes' in t&&t.estimate_minutes?' ・ 見積 '+t.estimate_minutes+'分':''}${edit&&state.history.some(h=>h.task_id===t.id&&h.kind==='focus')?' ・ 実績 '+duration(state.history.filter(h=>h.task_id===t.id&&h.kind==='focus').reduce((sum,h)=>sum+h.elapsed_seconds,0)):''}</small></div><span class="pill ${t.priority==='high'?'urgent':''}">${priorityNames[t.priority]||''}</span>${edit?button('集中','start-task',t.id,'ghost')+button('編集','edit-task',t.id,'ghost'):''}</div>`;}
+function taskProgress(task:Task){
+  if(!task.checklist.length&&!task.subtask_count)return '';
+  return ' ・ 進捗 '+task.progress+'%';
+}
+function taskRow(t:Task|DisplayTask,edit=true){return `<div class="task-row" ${edit?`draggable="true" data-task="${esc(t.id)}"`:""}><button class="check ${t.status==='done'?'checked':''}" data-act="${edit?'toggle-task':''}" data-id="${esc(t.id)}" ${edit?'':'disabled'} aria-label="完了切替">${t.status==='done'?'✓':''}</button><div class="grow"><strong class="${t.status==='done'?'strike':''}">${esc(t.title)}</strong><small>${esc(t.category||'未分類')}${t.due_date?' ・ '+esc(t.due_date):''}${'progress' in t?taskProgress(t):''} ${'kiosk' in t&&t.kiosk?' ・ Kiosk':''}${edit&&'estimate_minutes' in t&&t.estimate_minutes?' ・ 見積 '+t.estimate_minutes+'分':''}${edit&&state.history.some(h=>h.task_id===t.id&&h.kind==='focus')?' ・ 実績 '+duration(state.history.filter(h=>h.task_id===t.id&&h.kind==='focus').reduce((sum,h)=>sum+h.elapsed_seconds,0)):''}</small></div><span class="pill ${t.priority==='high'?'urgent':''}">${priorityNames[t.priority]||''}</span>${edit?button('集中','start-task',t.id,'ghost')+button('編集','edit-task',t.id,'ghost'):''}</div>`;}
 function home(){const open=categoryRows(state.tasks,'home').filter(t=>t.status!=='done'), due=open.filter(t=>t.due_date&&t.due_date<=today()), events=dayEvents(today(),categoryRows(state.events,'home')), seconds=categoryHistory('home').filter(h=>h.kind==='focus'&&h.ended_at&&day(new Date(h.ended_at))===today()).reduce((s,h)=>s+h.elapsed_seconds,0);return `<div class="view-tools">${categoryFilter('home',[...state.tasks,...state.events])}<div class="row">${button('＋ 予定追加','new-event')}${button('＋ タスク追加','new-task','','primary')}</div></div><div class="stats"><div class="stat"><span>未完了タスク</span><strong>${open.length}<small> 件</small></strong></div><div class="stat"><span>今日までの期限</span><strong>${due.length}<small> 件</small></strong></div><div class="stat"><span>今日の予定</span><strong>${events.length}<small> 件</small></strong></div><div class="stat"><span>今日の集中実績</span><strong>${duration(seconds)}</strong></div></div><div class="dashboard"><section class="panel"><div class="panel-head"><h2>今日の予定</h2>${button('＋ 予定','new-event')}</div>${events.map(e=>eventRow(e)).join('')||empty('予定はありません')}</section><section class="panel"><div class="panel-head"><h2>次のタスク</h2>${button('すべて','nav','tasks')}</div>${open.slice().sort((a,b)=>(a.due_date||'9999').localeCompare(b.due_date||'9999')).slice(0,6).map(t=>taskRow(t)).join('')||empty('タスクを追加しましょう')}</section><section class="panel">${timerCard()}</section><section class="panel"><div class="panel-head"><h2>最近のノート</h2>${button('＋ ノート','new-note')}</div>${state.notes.slice(0,5).map(n=>`<button class="note-row" data-act="edit-note" data-id="${esc(n.id)}"><strong>${n.pinned?'★ ':''}${esc(n.title)}</strong><small>${esc(n.folder||'未分類')} ・ ${dateLabel(n.updated_at)}</small></button>`).join('')||empty('ノートはありません')}</section></div>`;}
 function calendar(){const events=categoryRows(state.events,'calendar'),tasks=categoryRows(state.tasks,'calendar');const y=selectedDate.getFullYear(),m=selectedDate.getMonth(),first=new Date(y,m,1),start=new Date(y,m,1-first.getDay());let cells='';for(let i=0;i<42;i++){const d=new Date(start);d.setDate(start.getDate()+i);const ds=day(d),es=dayEvents(ds,events);cells+=`<div data-drop-date="${ds}" class="cal-cell ${d.getMonth()!==m?'outside':''} ${ds===today()?'is-today':''}"><button class="day-number" data-act="new-event" data-id="${ds}" aria-label="${ds} に予定追加">${d.getDate()}</button>${es.slice(0,3).map(e=>`<button class="cal-event ${colorClass(e.color)}" data-act="edit-event" data-id="${esc(e.id)}">${e.all_day?'':esc(localTime(e.start_at))+' '}${e.repeat_rule&&e.repeat_rule!=='none'?'↻ ':''}${esc(e.title)}</button>`).join('')}${es.length>3?`<small>ほか ${es.length-3} 件</small>`:''}</div>`;}const monthStart=day(first),monthEnd=day(new Date(y,m+1,1));const monthEvents=occurrences(events,first,new Date(y,m+1,1));return `<section class="panel calendar-panel"><div class="panel-head"><div class="row">${button('‹','month-prev')}<h2>${y}年 ${m+1}月</h2>${button('›','month-next')}${button('今日','month-today')}</div>${button('＋ 予定追加','new-event','','primary')}</div><div class="view-tools">${categoryFilter('calendar',[...state.events,...state.tasks])}</div><details class="calendar-tray" ${calendarTrayOpen?'open':''}><summary>タスクを予定に追加</summary><div class="drag-tray">${tasks.filter(t=>t.status!=='done').map(t=>`<button draggable="true" data-task="${esc(t.id)}" data-act="schedule-task" data-id="${esc(t.id)}" class="drag-task">⠿ ${esc(t.title)}</button>`).join('')||'<small>該当する未完了タスクはありません</small>'}</div><small>クリックするか、カレンダーの日付にドラッグしてください。</small></details><div class="calendar-grid">${['日','月','火','水','木','金','土'].map(d=>`<div class="weekday">${d}</div>`).join('')}${cells}</div></section><section class="panel"><div class="panel-head"><h2>月内の予定一覧</h2></div>${monthEvents.filter(e=>{const s=e.all_day?e.start_at:day(new Date(e.start_at));const end=e.all_day?e.end_at:day(new Date(e.end_at));return s<monthEnd&&end>=monthStart;}).map(e=>`<div class="event-list-date"><small>${esc(e.all_day?e.start_at:day(new Date(e.start_at)))}</small>${eventRow(e)}</div>`).join('')||empty('予定はありません')}</section>`;}
-function tasks(){const list=categoryRows(state.tasks,'tasks').filter(t=>(filter==='all'||t.status===filter)&&`${t.title} ${t.description} ${t.category}`.toLowerCase().includes(search.toLowerCase()));return `<section class="panel"><div class="panel-head"><div class="tabs">${[['all','すべて'],['todo','未着手'],['doing','進行中'],['done','完了']].map(([k,v])=>button(v,'filter',k,filter===k?'active':'ghost')).join('')}</div>${button(boardMode?'一覧':'カンバン','board-mode')}${button('＋ タスク追加','new-task','','primary')}</div><div class="view-tools">${categoryFilter('tasks',state.tasks)}<label>検索<input class="search" id="search" value="${esc(search)}" placeholder="タスク名・説明"></label></div><div id="task-list">${boardMode?`<div class="kanban">${Object.entries(statusNames).map(([status,label])=>`<section class="kanban-col" data-drop-status="${status}"><h3>${label} <span class="pill">${list.filter(t=>t.status===status).length}</span></h3>${list.filter(t=>t.status===status).map(t=>`<article class="kanban-card" draggable="true" data-task="${esc(t.id)}"><strong>${esc(t.title)}</strong><small>${esc(t.category||'未分類')} ・ ${esc(t.due_date||'期限なし')} ・ ${priorityNames[t.priority]}</small><div class="row">${button('編集','edit-task',t.id,'ghost')}${button('集中','start-task',t.id,'ghost')}</div><select data-board-task="${esc(t.id)}" aria-label="状態を変更">${Object.entries(statusNames).map(([v,n])=>`<option value="${v}" ${status===v?'selected':''}>${n}</option>`).join('')}</select></article>`).join('')||empty('タスクなし')}</section>`).join('')}</div>`:list.map(t=>taskRow(t)).join('')||empty('該当するタスクはありません')}</div></section>`;}
+function tasks(){const list=categoryRows(state.tasks,'tasks').filter(t=>(filter==='all'||t.status===filter)&&`${t.title} ${t.description} ${t.category}`.toLowerCase().includes(search.toLowerCase()));return `<section class="panel"><div class="panel-head"><div class="tabs">${[['all','すべて'],['todo','未着手'],['doing','進行中'],['done','完了']].map(([k,v])=>button(v,'filter',k,filter===k?'active':'ghost')).join('')}</div>${button(boardMode?'一覧':'カンバン','board-mode')}${button('＋ タスク追加','new-task','','primary')}</div><div class="view-tools">${categoryFilter('tasks',state.tasks)}<label>検索<input class="search" id="search" value="${esc(search)}" placeholder="タスク名・説明"></label></div><div id="task-list">${boardMode?`<div class="kanban">${Object.entries(statusNames).map(([status,label])=>`<section class="kanban-col" data-drop-status="${status}"><h3>${label} <span class="pill">${list.filter(t=>t.status===status).length}</span></h3>${list.filter(t=>t.status===status).map(t=>`<article class="kanban-card" draggable="true" data-task="${esc(t.id)}"><strong>${esc(t.title)}</strong><small>${esc(t.category||'未分類')} ・ ${esc(t.due_date||'期限なし')} ・ ${priorityNames[t.priority]}${taskProgress(t)}</small><div class="row">${button('編集','edit-task',t.id,'ghost')}${button('集中','start-task',t.id,'ghost')}</div><select data-board-task="${esc(t.id)}" aria-label="状態を変更">${Object.entries(statusNames).map(([v,n])=>`<option value="${v}" ${status===v?'selected':''}>${n}</option>`).join('')}</select></article>`).join('')||empty('タスクなし')}</section>`).join('')}</div>`:list.map(t=>taskRow(t)).join('')||empty('該当するタスクはありません')}</div></section>${seriesPanel(state.task_series,state.projects)}`;}
 function expandFolder(path:string){
   while(path){expandedFolders.add(path);path=path.slice(0,Math.max(0,path.lastIndexOf('/')));}
 }
@@ -145,7 +171,7 @@ function focus(){
   const history=categoryHistory('focus');
   return `<div class="view-tools">${categoryFilter('focus',state.tasks)}</div>
     <div class="dashboard"><section class="panel">${timerCard()}
-      <form id="custom-timer" class="inline-form">
+      <form id="custom-timer" class="inline-form">${projectPicker(state.projects)}
         <label>タスク<select name="task_id"><option value="">指定なし</option>
           ${tasks.map(t=>`<option value="${esc(t.id)}">${esc(t.title)}</option>`).join('')}
         </select></label>
@@ -178,12 +204,69 @@ function categoryField(value:string){
 }
 function taskSelect(id:string|null|undefined){return select('関連タスク','task_id',[['','なし'],...state.tasks.map(t=>[t.id,t.title] as [string,string])],id||'');}
 type Table='tasks'|'events'|'notes';
-function editor(table:Table,id='',date='',task=''){rich?.destroy();rich=undefined;const record=state[table].find(r=>r.id===id);const linked=state.tasks.find(t=>t.id===task);let html=field('タイトル','title',record?.title||linked?.title,'text','required maxlength="200"');if(table==='tasks'){const item=state.tasks.find(r=>r.id===id);html+=`<div class="form-grid">${select('状態','status',Object.entries(statusNames),item?.status||'todo')}${select('優先度','priority',Object.entries(priorityNames),item?.priority||'normal')}${field('期限','due_date',item?.due_date,'date')}${field('見積時間（分）','estimate_minutes',item?.estimate_minutes||0,'number','min="0" max="100000"')}${categoryField(item?.category??categoryFilters[view as CategoryView]?.value??'')}</div>${area('説明','description',item?.description)}`;}
+function editor(table:Table,id='',date='',task='',defaultProject=''){rich?.destroy();rich=undefined;const record=state[table].find(r=>r.id===id);const linked=state.tasks.find(t=>t.id===task);let html=field('タイトル','title',record?.title||linked?.title,'text','required maxlength="200"');if(table==='tasks'){const item=state.tasks.find(r=>r.id===id);html+=`<div class="form-grid">${select('状態','status',Object.entries(statusNames),item?.status||'todo')}${select('優先度','priority',Object.entries(priorityNames),item?.priority||'normal')}${field('期限','due_date',item?.due_date,'date')}${field('予定工数（分）','estimate_minutes',item?.estimate_minutes||0,'number','min="0" max="100000"')}${categoryField(item?.category??categoryFilters[view as CategoryView]?.value??'')}</div>${area('説明','description',item?.description)}${taskPlanningFields(state.tasks,item)}`;}
 if(table==='events'){const item=state.events.find(r=>r.id===id);const a=date?new Date(date+'T09:00:00'):new Date();a.setSeconds(0,0);const b=new Date(a.getTime()+(linked?.estimate_minutes||60)*60000);const all=!!item?.all_day;html+=`${check('終日予定','all_day',all)}<div class="form-grid">${field('開始','start_at',item?.start_at?(all?item?.start_at:localInput(new Date(item.start_at))):localInput(a),all?'date':'datetime-local','required')}${field('終了（終日ではこの日を含まない）','end_at',item?.end_at?(all?item?.end_at:localInput(new Date(item.end_at))):localInput(b),all?'date':'datetime-local','required')}${select('色','color',[['blue','青'],['green','緑'],['purple','紫'],['orange','橙'],['red','赤']],item?.color||'blue')}${taskSelect(item?.task_id||task)}${categoryField(item?.category??linked?.category??categoryFilters[view as CategoryView]?.value??'')}${select('繰り返し（日本時間）','repeat_rule',[['none','なし'],['daily','毎日'],['weekly','毎週'],['monthly','毎月（同じ日）'],['yearly','毎年']],item?.repeat_rule||'none')}${field('繰り返し終了日（任意・含む）','repeat_until',item?.repeat_until,'date')}</div>${item?.repeat_rule&&item?.repeat_rule!=='none'?'<p class="muted">編集・削除は予定シリーズ全体に適用します。</p>':''}${area('説明','description',item?.description)}`;}
 if(table==='notes'){const item=state.notes.find(r=>r.id===id);html+=`<div class="form-grid">${field('フォルダ（例：仕事/会議）','folder',item?.folder??noteFolder??'','text','maxlength="100"')}${field('タグ（カンマ区切り）','tags',item?.tags,'text','maxlength="300"')}${taskSelect(item?.task_id)}${check('ピン留め','pinned',item?.pinned)}</div><div class="row editor-tools">${button('Markdown','source-mode')}${button('リッチテキスト','rich-mode')}${button('太字','md-format','bold')}${button('見出し','md-format','heading')}${button('表','md-format','table')}${button('Mermaid','md-format','mermaid')}${button('数式','md-format','math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文','content',item?.content,12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item?.content||'')}</div></div></div><input type="hidden" name="version" value="${item?.version||1}">${id?`<section class="attachment-section"><h3>添付ファイル</h3><input type="file" id="attachment-input" multiple><small>1ファイル最大10 MiB。選択すると即時保存し、本文にリンクを挿入します（本文は保存ボタンで確定）。Kioskではファイルは公開しません。</small><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る','note-history',id)}`:'<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;}
-html+=check('Kioskに表示する（端末に公開）','kiosk',record?.kiosk);dialog.innerHTML=`<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id?'編集':'新規作成'} / ${table==='tasks'?'タスク':table==='events'?'予定':'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id?`<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">${table==='notes'?'ゴミ箱に移動':'削除'}</button>`:''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;dialog.showModal();if(table==='notes'){void vendor?.enhance(dialog);if(id)void loadAttachments(id);}}
+html+=projectPicker(state.projects,record?record.project_id:defaultProject||linked?.project_id)+check('Kioskに表示する（端末に公開）','kiosk',record?.kiosk);dialog.innerHTML=`<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id?'編集':'新規作成'} / ${table==='tasks'?'タスク':table==='events'?'予定':'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id?`<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">${table==='notes'?'ゴミ箱に移動':'削除'}</button>`:''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;dialog.showModal();if(table==='notes'){void vendor?.enhance(dialog);if(id)void loadAttachments(id);}}
 async function mutate(path:string,method:string,data?:object){await api(path,method,data);await refresh();}
-document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement).closest<HTMLElement>('[data-act]');if(!el||!el.dataset.act)return;const a=el.dataset.act,id=el.dataset.id||'';try{if(a==='board-mode'){boardMode=!boardMode;filter='all';renderApp();}else if(a==='schedule-task'){editor('events','',today(),id);}else if(a==='rich-mode'){if(!vendor)throw Error('リッチエディタには npm ci と npm run build が必要です');if(!rich){const source=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;if(/```(?:mermaid|math)|\$/.test(source.value)&&!confirm('数式・図などの特殊なMarkdownは変換で書式が変わる可能性があります。続けますか？'))return;const host=dialog.querySelector<HTMLElement>('#rich-editor')!;host.hidden=false;rich=vendor.createEditor(host,source.value);dialog.querySelector<HTMLElement>('#source-editor')!.hidden=true;}}else if(a==='source-mode'){syncRich();}else if(a==='md-format'){syncRich();const el=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;const picked=el.value.slice(el.selectionStart,el.selectionEnd);const samples:Record<string,string>={bold:'**'+(picked||'太字')+'**',heading:'\n## '+(picked||'見出し')+'\n',table:'\n| 項目 | 内容 |\n| --- | --- |\n| A | B |\n',mermaid:'\n```mermaid\nflowchart TD\n  A[開始] --> B[完了]\n```\n',math:'$'+(picked||'E=mc^2')+'$'};el.setRangeText(samples[id],el.selectionStart,el.selectionEnd,'end');el.dispatchEvent(new Event('input',{bubbles:true}));el.focus();}else if(a==='open-note-history'){await showHistory(id);}else if(a==='note-history'){if(!confirm('未保存の本文変更は破棄して履歴を開きますか？'))return;await showHistory(id);}else if(a==='history-back'){dialog.close();editor('notes',id);}else if(a==='restore-note'){const [nid,rev,version]=id.split(':');if(confirm('この履歴を新しいバージョンとして復元しますか？')){await api(`/notes/${nid}/revisions/${rev}`,'POST',{version:Number(version)});dialog.close();await refresh();flash('復元しました');}}else if(a==='delete-attachment'){const [nid,aid]=id.split(':');if(confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')){await api(`/notes/${nid}/attachments/${aid}`,'DELETE');await loadAttachments(nid);}}else if(a==='nav'){view=id;closeTrash();filter='all';search='';renderApp();if(view==='kiosk')await loadDevices();}else if(a==='refresh'){await refresh();if(view==='notes'&&trashedNotes)await loadTrash();if(view==='kiosk')await loadDevices();}else if(a==='logout'){await api('/logout','POST',{});logoutView();}else if(a==='kiosk-logout'){await api('/kiosk/logout','POST',{});logoutView();}else if(a==='fullscreen'){if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}else if(a==='new-task')editor('tasks');else if(a==='edit-task')editor('tasks',id);else if(a==='new-event')editor('events','',id);else if(a==='edit-event')editor('events',id);else if(a==='new-note')editor('notes');else if(a==='edit-note')editor('notes',id);else if(a==='open-trash'){
+document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement).closest<HTMLElement>('[data-act]');if(!el||!el.dataset.act)return;const a=el.dataset.act,id=el.dataset.id||'';try{if(a==='board-mode'){boardMode=!boardMode;filter='all';renderApp();}else if(a==='schedule-task'){editor('events','',today(),id);}else if(a==='rich-mode'){if(!vendor)throw Error('リッチエディタには npm ci と npm run build が必要です');if(!rich){const source=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;if(/```(?:mermaid|math)|\$/.test(source.value)&&!confirm('数式・図などの特殊なMarkdownは変換で書式が変わる可能性があります。続けますか？'))return;const host=dialog.querySelector<HTMLElement>('#rich-editor')!;host.hidden=false;rich=vendor.createEditor(host,source.value);dialog.querySelector<HTMLElement>('#source-editor')!.hidden=true;}}else if(a==='source-mode'){syncRich();}else if(a==='md-format'){syncRich();const el=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;const picked=el.value.slice(el.selectionStart,el.selectionEnd);const samples:Record<string,string>={bold:'**'+(picked||'太字')+'**',heading:'\n## '+(picked||'見出し')+'\n',table:'\n| 項目 | 内容 |\n| --- | --- |\n| A | B |\n',mermaid:'\n```mermaid\nflowchart TD\n  A[開始] --> B[完了]\n```\n',math:'$'+(picked||'E=mc^2')+'$'};el.setRangeText(samples[id],el.selectionStart,el.selectionEnd,'end');el.dispatchEvent(new Event('input',{bubbles:true}));el.focus();}else if(a==='open-note-history'){await showHistory(id);}else if(a==='note-history'){if(!confirm('未保存の本文変更は破棄して履歴を開きますか？'))return;await showHistory(id);}else if(a==='history-back'){dialog.close();editor('notes',id);}else if(a==='restore-note'){const [nid,rev,version]=id.split(':');if(confirm('この履歴を新しいバージョンとして復元しますか？')){await api(`/notes/${nid}/revisions/${rev}`,'POST',{version:Number(version)});dialog.close();await refresh();flash('復元しました');}}else if(a==='delete-attachment'){const [nid,aid]=id.split(':');if(confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')){await api(`/notes/${nid}/attachments/${aid}`,'DELETE');await loadAttachments(nid);}}else if(a==='nav'){
+  view=id;
+  closeTrash();
+  filter='all';
+  search='';
+  renderApp();
+  if(view==='kiosk')await loadDevices();
+  if(view==='projects')await loadEffort();
+}else if(a==='project-select'){
+  selectedProject=id;
+  renderApp();
+  app.querySelector<HTMLButtonElement>('[data-act="project-select"][aria-pressed="true"]')?.focus();
+}else if(a==='project-add'||a==='project-edit'){
+  dialog.innerHTML=projectForm(state.projects.find(project=>project.id===id));
+  dialog.showModal();
+}else if(a==='project-remove'){
+  if(!confirm('プロジェクトを削除しますか？ 関連データは未所属になります。'))return;
+  await api('/projects/'+id,'DELETE');
+  dialog.close();
+  selectedProject='';
+  await refresh();
+}else if(a==='project-add-task'){
+  editor('tasks','','','',id);
+}else if(a==='project-add-event'){
+  editor('events','','','',id);
+}else if(a==='project-add-note'){
+  editor('notes','','','',id);
+}else if(a==='project-view-note'){
+  view='notes';
+  closeTrash();
+  search='';
+  pendingNote=id;
+  openLinkedNote();
+  renderApp();
+}else if(a==='start-project-focus'){
+  await mutate('/timer/start','POST',{project_id:id,kind:'focus',minutes:25});
+  flash('タイマーを開始しました');
+}else if(a==='checklist-add'){
+  const list=dialog.querySelector('#task-checklist');
+  list?.insertAdjacentHTML('beforeend',checklistRow());
+  list?.lastElementChild?.querySelector<HTMLInputElement>('[name=check-title]')?.focus();
+}else if(a==='checklist-remove'){
+  el.closest('.checklist-item')?.remove();
+  dialog.querySelector<HTMLButtonElement>('[data-act=checklist-add]')?.focus();
+}else if(a==='series-add'){
+  dialog.innerHTML=seriesForm(state.projects,todayInTokyo());
+  dialog.showModal();
+}else if(a==='series-history'){
+  const series=state.task_series.find(item=>item.id===id);
+  if(!series)return;
+  dialog.innerHTML=seriesHistory(series,state.tasks);
+  dialog.showModal();
+}else if(a==='series-edit-occurrence'){
+  editor('tasks',id);
+}else if(a==='series-toggle'){
+  const series=state.task_series.find(item=>item.id===id);
+  if(series)await mutate('/task-series/'+id,'PUT',{enabled:!series.enabled});
+}else if(a==='refresh'){await refresh();if(view==='notes'&&trashedNotes)await loadTrash();if(view==='kiosk')await loadDevices();}else if(a==='logout'){await api('/logout','POST',{});logoutView();}else if(a==='kiosk-logout'){await api('/kiosk/logout','POST',{});logoutView();}else if(a==='fullscreen'){if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}else if(a==='new-task')editor('tasks');else if(a==='edit-task')editor('tasks',id);else if(a==='new-event')editor('events','',id);else if(a==='edit-event')editor('events',id);else if(a==='new-note')editor('notes');else if(a==='edit-note')editor('notes',id);else if(a==='open-trash'){
   await loadTrash();
 }else if(a==='close-trash'){
   closeTrash();
@@ -200,7 +283,28 @@ document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement)
   if(trashedNotes)await loadTrash();
   flash('ノートを完全に削除しました');
 }else if(a==='folder-toggle'||a==='folder-select'||a==='folder-all'){if(a==='folder-toggle'){if(!expandedFolders.delete(id))expandedFolders.add(id);}else{missingNote=false;noteFolder=a==='folder-all'?null:id;expandFolder(id);}renderApp();Array.from(app.querySelectorAll<HTMLButtonElement>('[data-act="'+a+'"]')).find(button=>button.dataset.id===id)?.focus();}else if(a==='select-note'){missingNote=false;noteId=id;renderApp();document.querySelector<HTMLButtonElement>('.note-row.chosen')?.focus();}else if(a==='close-dialog')dialog.close();else if(a==='delete-item'){const table=dialog.querySelector<HTMLFormElement>('form')!.dataset.table;if(!confirm(table==='notes'?'ノートをゴミ箱に移動しますか？':'削除しますか？'))return;await api(`/${table}/${id}`,'DELETE');dialog.close();await refresh();flash(table==='notes'?'ゴミ箱に移動しました':'削除しました');}else if(a==='toggle-task'){const t=state.tasks.find(t=>t.id===id)!;await mutate(`/tasks/${id}`,'PUT',{...t,status:t.status==='done'?'todo':'done'});}else if(a==='filter'){filter=id;renderApp();}else if(a.startsWith('month-')){selectedDate=a==='month-today'?new Date():new Date(selectedDate.getFullYear(),selectedDate.getMonth()+(a==='month-prev'?-1:1),1);renderApp();}else if(['start-task','start-free','start-break'].includes(a)){await mutate('/timer/start','POST',{task_id:a==='start-task'?id:null,kind:a==='start-break'?'break':'focus',minutes:a==='start-break'?5:25});flash('タイマーを開始しました');}else if(a==='timer-action'){await mutate('/timer/action','POST',{action:id,id:state.timer?.id});}else if(a==='refresh-devices')await loadDevices();else if(a==='revoke-device'){if(confirm('この端末の登録を解除しますか？')){await api('/devices/'+id,'DELETE');await loadDevices();}}else if(a==='export'){const data=await api('/export');download('workspace-'+today()+'.json',JSON.stringify(data,null,2),'application/json');}else if(a==='export-ics')exportIcs(state.events);else if(a==='export-note'){const n=state.notes.find(n=>n.id===id)!;download(n.title.replace(/[\\/:*?"<>|]/g,'_')+'.md',n.content,'text/markdown;charset=utf-8');}}catch(e){flash(errorMessage(e),true);}});
-document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.target as HTMLFormElement;if(f.dataset.pending)return;f.dataset.pending='1';try{if(f.id==='edit-form')syncRich();const data:Record<string,string>={};for(const [key,value] of new FormData(f)){if(typeof value==='string')data[key]=value;}if(f.id==='login-form'){await api(kioskMode?'/kiosk/pair':'/login','POST',kioskMode?{code:data.credential}:{password:data.credential});await refresh();}else if(f.id==='edit-form'){const table=f.dataset.table!,id=f.dataset.id;const {'category-choice':categoryChoice,'category-custom':customCategory,...fields}=data;const payload:Record<string,string|boolean>={...fields,kiosk:data.kiosk==='on'};if(typeof categoryChoice==='string')payload.category=categoryChoice==='custom'?String(customCategory??'').trim():categoryChoice.slice('category:'.length);if(table==='notes')payload.pinned=data.pinned==='on';if(table==='events'){payload.all_day=data.all_day==='on';if(!payload.all_day){payload.start_at=new Date(String(payload.start_at)).toISOString();payload.end_at=new Date(String(payload.end_at)).toISOString();}}const result=id?{id}:await api<{id:string}>('/'+table,'POST',payload);if(id)await api('/'+table+'/'+id,'PUT',payload);if(table==='notes'){missingNote=false;noteId=id||result.id;const path=folderPath(String(data.folder??''));if(noteFolder!==null&&!inFolder(path,noteFolder))noteFolder=path;expandFolder(path);search='';}dialog.close();await refresh();flash('保存しました');}else if(f.id==='device-form'){const d=await api<{code:string}>('/devices','POST',data);const el=document.querySelector('#pair-code');if(el)el.innerHTML=`<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;f.reset();await loadDevices();}else if(f.id==='custom-timer'){await mutate('/timer/start','POST',{...data,kind:'focus'});}}catch(e){flash(errorMessage(e),true);}finally{delete f.dataset.pending;}});
+document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.target as HTMLFormElement;if(f.dataset.pending)return;f.dataset.pending='1';try{if(f.id==='edit-form')syncRich();const data:Record<string,string>={};for(const [key,value] of new FormData(f)){if(typeof value==='string')data[key]=value;}if(f.id==='login-form'){await api(kioskMode?'/kiosk/pair':'/login','POST',kioskMode?{code:data.credential}:{password:data.credential});await refresh();}else if(f.id==='edit-form'){const table=f.dataset.table!,id=f.dataset.id;const {'category-choice':categoryChoice,'category-custom':customCategory,...fields}=data;const payload:Record<string,unknown>={...fields,kiosk:data.kiosk==='on'};if(table==='tasks')Object.assign(payload,taskPlanningInput(f));if(typeof categoryChoice==='string')payload.category=categoryChoice==='custom'?String(customCategory??'').trim():categoryChoice.slice('category:'.length);if(table==='notes')payload.pinned=data.pinned==='on';if(table==='events'){payload.all_day=data.all_day==='on';if(!payload.all_day){payload.start_at=new Date(String(payload.start_at)).toISOString();payload.end_at=new Date(String(payload.end_at)).toISOString();}}const result=id?{id}:await api<{id:string}>('/'+table,'POST',payload);if(id)await api('/'+table+'/'+id,'PUT',payload);if(table==='notes'){missingNote=false;noteId=id||result.id;const path=folderPath(String(data.folder??''));if(noteFolder!==null&&!inFolder(path,noteFolder))noteFolder=path;expandFolder(path);search='';}dialog.close();await refresh();flash('保存しました');}else if(f.id==='project-form'){
+  const id=f.dataset.id;
+  if(id){
+    await api('/projects/'+id,'PUT',data);
+    selectedProject=id;
+  }else{
+    const created=await api<{id:string}>('/projects','POST',data);
+    selectedProject=created.id;
+  }
+  dialog.close();
+  await refresh();
+  flash('保存しました');
+}else if(f.id==='series-form'){
+  await api('/task-series','POST',data);
+  dialog.close();
+  await refresh();
+  flash('繰り返しタスクを追加しました');
+}else if(f.id==='effort-form'){
+  effortPeriod=data.period==='month'?'month':'week';
+  effortDate=data.date;
+  await loadEffort();
+}else if(f.id==='device-form'){const d=await api<{code:string}>('/devices','POST',data);const el=document.querySelector('#pair-code');if(el)el.innerHTML=`<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;f.reset();await loadDevices();}else if(f.id==='custom-timer'){await mutate('/timer/start','POST',{...data,kind:'focus'});}}catch(e){flash(errorMessage(e),true);}finally{delete f.dataset.pending;}});
 document.addEventListener('toggle',ev=>{const details=ev.target as HTMLDetailsElement;if(details.isConnected&&details.matches('.calendar-tray'))calendarTrayOpen=details.open;},true);
 document.addEventListener('compositionend',ev=>{const el=ev.target as HTMLInputElement;if(el.id==='search')el.dispatchEvent(new Event('input',{bubbles:true}));});
 document.addEventListener('input',ev=>{const el=ev.target as HTMLInputElement;if(el.id==='search'&&!(ev as InputEvent).isComposing){search=el.value;const pos=el.selectionStart;renderApp();const next=document.querySelector<HTMLInputElement>('#search');next?.focus();if(pos!==null)next?.setSelectionRange(pos,pos);}if(el.name==='content'){const p=document.querySelector('#md-preview');if(p){p.innerHTML=markdown(el.value);void vendor?.enhance(p);}}});

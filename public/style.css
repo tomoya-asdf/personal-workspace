@@ -59,3 +59,21 @@
   #note-list { max-height: 37vh; overflow: auto }
   .calendar-panel .panel-head .row { gap: 6px }
 }
+
+.project-description { white-space: pre-wrap; overflow-wrap: anywhere }
+.project-list { flex-wrap: wrap }
+.project-records {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 16px;
+}
+.project-records > section, .effort-table { min-width: 0 }
+.project-records .history-row { justify-content: space-between }
+.project-records .history-row button { text-align: left; white-space: normal; overflow-wrap: anywhere }
+.effort-table { overflow-x: auto }
+.effort-table table { width: 100%; text-align: left; white-space: nowrap; border-collapse: collapse }
+.effort-table :is(th, td) { padding: 8px 12px; border-bottom: 1px solid var(--line) }
+.task-planning { display: grid; gap: 12px; margin-block: 14px }
+.task-planning h3 { margin-bottom: 0 }
+.task-predecessors { display: grid; gap: 6px; padding: 8px; max-height: 200px; overflow-y: auto }
+.checklist-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; margin-block-end: 6px }

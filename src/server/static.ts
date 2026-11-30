@@ -6,6 +6,7 @@ const files=new Set([
   '/style.css','/manifest.webmanifest','/icon.svg',
   '/assets/app.js','/assets/api.js','/assets/export.js','/assets/format.js',
   '/assets/recurrence.js','/assets/enhancements.js',
+  '/assets/project-view.js','/assets/task-planning.js',
   '/assets/notes/markdown.js','/assets/notes/view.js',
 ]);
 const types:Record<string,string>={

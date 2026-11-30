@@ -136,7 +136,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');
@@ -166,6 +166,96 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
       assert.deepEqual(await stored.all('SELECT id FROM attachments WHERE note_id=?',[nid]),[]);
       assert.deepEqual(await stored.all('SELECT version FROM note_revisions WHERE note_id=?',[nid]),[]);
     }finally{await stored.close();}
+    const projectId=(await req('/projects','POST',{name:'請求管理',description:'プロジェクト説明'},admin,201)).j.id;
+    await req('/projects/'+projectId,'PUT',{name:'支払い管理',description:'プロジェクト説明'});
+    assert.equal((await req('/projects')).j[0].name,'支払い管理');
+    const projectEvent=(await req('/events','POST',{...event,task_id:null,project_id:projectId},admin,201)).j.id;
+    const projectNote=(await req('/notes','POST',{title:'支払い資料',project_id:projectId},admin,201)).j.id;
+    const plan={project_id:projectId,due_date:'2020-02-29'};
+    const parentTask={...plan,title:'親タスク',estimate_minutes:60};
+    const childTask={...plan,title:'サブタスク',estimate_minutes:30};
+    const predecessorTask={title:'先行タスク'};
+    const parentId=(await req('/tasks','POST',{...parentTask,checklist:[{title:'資料確認',completed:false}]},admin,201)).j.id;
+    const predecessorId=(await req('/tasks','POST',predecessorTask,admin,201)).j.id;
+    const childId=(await req('/tasks','POST',{...childTask,parent_id:parentId,predecessor_ids:[predecessorId]},admin,201)).j.id;
+    await req('/tasks/'+parentId,'PUT',{...parentTask,parent_id:childId},admin,409);
+    await req('/tasks/'+childId,'PUT',{...childTask,predecessor_ids:[parentId]},admin,409);
+    await req('/tasks/'+parentId,'PUT',{...parentTask,status:'done'},admin,409);
+    await req('/tasks/'+childId,'PUT',{...childTask,status:'done'},admin,409);
+    await req('/tasks/'+predecessorId,'PUT',{...predecessorTask,status:'done'});
+    await req('/tasks/'+childId,'PUT',{...childTask,status:'done'});
+    let planning=(await req('/state')).j;
+    assert.equal(planning.tasks.find(task=>task.id===parentId).progress,50);
+    assert.equal(planning.tasks.find(task=>task.id===parentId).subtask_count,1);
+    assert.equal(planning.events.find(record=>record.id===projectEvent).project_id,projectId);
+    assert.equal(planning.notes.find(record=>record.id===projectNote).project_id,projectId);
+    const child=planning.tasks.find(task=>task.id===childId);
+    assert.equal(child.parent_id,parentId);
+    assert.deepEqual(child.predecessor_ids,[predecessorId]);
+    assert.ok(child.completed_at);
+    await req('/tasks/'+predecessorId,'PUT',{...predecessorTask,status:'todo'},admin,409);
+    await req('/tasks/'+parentId,'PUT',{...parentTask,status:'done',checklist:[{title:'資料確認',completed:true}]});
+    assert.equal((await req('/state')).j.tasks.find(task=>task.id===parentId).progress,100);
+
+    const seriesId=(await req('/task-series','POST',{
+      title:'月末の支払い',repeat_rule:'monthly',first_due_date:'2020-01-31',repeat_until:'2020-03-31',
+      project_id:projectId,estimate_minutes:20,
+    },admin,201)).j.id;
+    const occurrences=async()=>(await req('/state')).j.tasks
+      .filter(task=>task.series_id===seriesId).sort((a,b)=>a.occurrence_date.localeCompare(b.occurrence_date));
+    let generated=await occurrences();
+    assert.deepEqual(generated.map(task=>task.occurrence_date),['2020-01-31','2020-02-29','2020-03-31']);
+    await req('/tasks/'+generated[0].id,'PUT',{...generated[0],status:'done'});
+    generated=await occurrences();
+    assert.deepEqual(generated.map(task=>task.status),['done','todo','todo']);
+    assert.ok(generated[0].completed_at);
+    await req('/task-series/'+seriesId,'PUT',{enabled:false});
+    assert.equal((await req('/task-series')).j.find(series=>series.id===seriesId).enabled,0);
+    await req('/task-series/'+seriesId,'PUT',{enabled:true});
+    const catchupId=(await req('/task-series','POST',{
+      title:'毎週の報告',repeat_rule:'weekly',first_due_date:'9998-01-01',
+    },admin,201)).j.id;
+    const schedule=await openDb();
+    try{
+      await schedule.run('UPDATE task_series SET first_due_date=?,repeat_until=? WHERE id=?',[
+        '2020-01-01','2020-01-08',catchupId,
+      ]);
+    }finally{await schedule.close();}
+    await stop();
+    await start();
+    assert.deepEqual((await occurrences()).map(task=>task.id),generated.map(task=>task.id));
+    assert.deepEqual((await req('/state')).j.tasks.filter(task=>task.series_id===catchupId)
+      .map(task=>task.occurrence_date).sort(),['2020-01-01','2020-01-08']);
+
+    const work=(await req('/timer/start','POST',{task_id:childId,minutes:1})).j;
+    assert.equal(work.project_id,projectId);
+    await req('/timer/action','POST',{id:work.id,action:'stop'});
+    const shortBreak=(await req('/timer/start','POST',{project_id:projectId,kind:'break'})).j;
+    await req('/timer/action','POST',{id:shortBreak.id,action:'stop'});
+    const timeFixture=await openDb();
+    try{
+      await timeFixture.run('UPDATE timer_sessions SET elapsed_seconds=600,ended_at=? WHERE id=?',['2020-02-29T14:59:59.999Z',work.id]);
+      await timeFixture.run('UPDATE timer_sessions SET elapsed_seconds=180,ended_at=? WHERE id=?',['2020-02-29T14:00:00.000Z',shortBreak.id]);
+      await timeFixture.run('UPDATE tasks SET completed_at=? WHERE id=?',['2020-02-29T15:00:00.000Z',childId]);
+      await timeFixture.run('UPDATE tasks SET completed_at=? WHERE id=?',['2020-02-29T14:59:59.999Z',parentId]);
+    }finally{await timeFixture.close();}
+    const february=(await req('/effort?period=month&date=2020-02-29')).j;
+    assert.deepEqual([february.start_date,february.end_date],['2020-02-01','2020-03-01']);
+    assert.deepEqual(february.rows.find(row=>row.project_id===projectId),{
+      project_id:projectId,project_name:'支払い管理',planned_minutes:110,actual_seconds:600,completed_tasks:1,
+    });
+    const week=(await req('/effort?period=week&date=2020-03-01')).j;
+    assert.deepEqual([week.start_date,week.end_date],['2020-02-24','2020-03-02']);
+    assert.equal(week.rows.find(row=>row.project_id===projectId).completed_tasks,2);
+    await req('/tasks/'+childId,'PUT',{...childTask,project_id:null,status:'done'});
+    planning=(await req('/state')).j;
+    assert.equal(planning.history.find(session=>session.id===work.id).project_id,projectId);
+    await req('/projects/'+projectId,'DELETE');
+    planning=(await req('/state')).j;
+    assert.equal(planning.history.find(session=>session.id===work.id).project_id,null);
+    assert.equal(planning.tasks.find(task=>task.id===parentId).project_id,null);
+    assert.equal(planning.notes.find(record=>record.id===projectNote).project_id,null);
+    assert.equal(planning.events.find(record=>record.id===projectEvent).project_id,null);
     await req('/logout','POST',{});
     await req('/state','GET',undefined,admin,401);
     admin=(await req('/login','POST',{password:'test-secret'},'')).c;

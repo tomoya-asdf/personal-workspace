@@ -3,6 +3,62 @@ import { readFileSync } from 'node:fs';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+test('groups records in a project, calculates subtask progress, and shows recurring task history', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', { name: 'ログイン', exact: true }).click();
+  const nav = name => page.locator('.nav-item').filter({ hasText: name }).click();
+  const dialog = page.getByRole('dialog');
+  await nav('プロジェクト');
+  await page.getByRole('button', { name: 'プロジェクト追加' }).click();
+  await dialog.getByLabel('プロジェクト名').fill('月末報告プロジェクト');
+  await dialog.getByRole('button', { name: '保存' }).click();
+  await expect(page.getByRole('heading', { name: '月末報告プロジェクト' })).toBeVisible();
+
+  await page.getByRole('button', { name: '＋ タスク', exact: true }).click();
+  await dialog.getByLabel('タイトル').fill('報告書を書く');
+  await dialog.getByLabel('期限', { exact: true }).fill('2020-02-29');
+  await dialog.getByLabel('予定工数（分）').fill('60');
+  await dialog.getByRole('button', { name: '項目追加' }).click();
+  await dialog.getByLabel('チェック項目の内容').fill('表を確認');
+  await dialog.getByRole('checkbox', { name: '完了', exact: true }).check();
+  await dialog.getByRole('button', { name: '保存' }).click();
+
+  await page.getByRole('button', { name: '＋ タスク', exact: true }).click();
+  await dialog.getByLabel('タイトル').fill('報告書の下調べ');
+  await dialog.getByLabel('親タスク').selectOption({ label: '報告書を書く' });
+  await dialog.getByRole('button', { name: '保存' }).click();
+  const parent = page.locator('.project-records .history-row').filter({ hasText: '報告書を書く' });
+  await expect(parent).toContainText('進捗 50%');
+  await page.getByRole('button', { name: '報告書の下調べ' }).click();
+  await dialog.getByLabel('状態').selectOption('done');
+  await dialog.getByRole('button', { name: '保存' }).click();
+  await expect(parent).toContainText('進捗 100%');
+
+  await page.getByRole('button', { name: '＋ ノート', exact: true }).click();
+  await dialog.getByLabel('タイトル').fill('報告ノート');
+  await dialog.getByRole('button', { name: '保存' }).click();
+  await expect(page.locator('.project-records').getByRole('button', { name: '報告ノート' })).toBeVisible();
+  await page.getByRole('button', { name: '＋ 予定', exact: true }).click();
+  await dialog.getByLabel('タイトル').fill('レビュー会議');
+  await dialog.getByRole('button', { name: '保存' }).click();
+  await expect(page.locator('.project-records').getByRole('button', { name: 'レビュー会議' })).toBeVisible();
+  await page.getByLabel('集計期間').selectOption('month');
+  await page.getByLabel('基準日').fill('2020-02-29');
+  await page.getByRole('button', { name: '集計', exact: true }).click();
+  await expect(page.getByRole('row', { name: '月末報告プロジェクト 1 0 -1 0' })).toBeVisible();
+
+  await nav('タスク');
+  await page.getByRole('button', { name: '繰り返しタスク追加' }).click();
+  await dialog.getByLabel('タイトル').fill('毎日の学習');
+  await dialog.getByLabel('初回の期限').fill('2020-02-28');
+  await dialog.getByLabel('繰り返し終了日').fill('2020-02-29');
+  await dialog.getByRole('button', { name: '追加', exact: true }).click();
+  await page.locator('.history-row').filter({ hasText: '毎日の学習' }).getByRole('button', { name: '履歴' }).click();
+  await expect(dialog.locator('.history-row')).toHaveCount(2);
+  await expect(dialog.getByText('2020-02-29', { exact: true })).toBeVisible();
+});
+
 test('moves a note to the trash, restores it, and permanently deletes it', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');

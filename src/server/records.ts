@@ -3,14 +3,20 @@ import { body, fail, json } from './http.ts';
 import { randomUUID } from 'node:crypto';
 import type { Queries, Value } from '../database/connection.ts';
 import { now } from './security.ts';
+import { projectId } from './projects.ts';
+import { assertTaskCompletion, saveTaskDetails } from './task-graph.ts';
 import { choice, date, flag, instant, integer, taskId, text } from './validation.ts';
 type Table='tasks'|'events'|'notes';
 
 async function fields(db:Queries,table:Table,b:Record<string,unknown>):Promise<Record<string,Value>>{
-  const common={title:text(b.title,200,true)};
+  const common:Record<string,Value>={title:text(b.title,200,true)};
+  if(b.project_id!==undefined)common.project_id=await projectId(db,b.project_id);
   if(table==='notes')return {...common,content:text(b.content,250000),folder:text(b.folder,100),tags:text(b.tags,300),task_id:await taskId(db,b.task_id),pinned:flag(b.pinned),kiosk:flag(b.kiosk)};
   const category:Record<string,Value>=b.category===undefined?{}:{category:text(b.category,100)};
-  if(table==='tasks')return {...common,description:text(b.description,20000),status:choice(b.status,['todo','doing','done'],'todo'),priority:choice(b.priority,['low','normal','high'],'normal'),due_date:date(b.due_date),estimate_minutes:integer(b.estimate_minutes,0,100000),...category,kiosk:flag(b.kiosk)};
+  if(table==='tasks'){
+    const parent:Record<string,Value>=b.parent_id===undefined?{}:{parent_id:await taskId(db,b.parent_id)};
+    return {...common,description:text(b.description,20000),status:choice(b.status,['todo','doing','done'],'todo'),priority:choice(b.priority,['low','normal','high'],'normal'),due_date:date(b.due_date),estimate_minutes:integer(b.estimate_minutes,0,100000),...category,...parent,kiosk:flag(b.kiosk)};
+  }
   const all_day=flag(b.all_day);
   const start_at=all_day?date(b.start_at):instant(b.start_at);
   const end_at=all_day?date(b.end_at):instant(b.end_at);
@@ -30,28 +36,47 @@ export async function records({db,req,res,p,m}:RequestContext) {
   if(m==='DELETE'&&id){
     const changed=note
       ? await db.run('UPDATE notes SET deleted_at=? WHERE id=? AND deleted_at IS NULL',[now(),id])
-      : await db.run(`DELETE FROM ${table} WHERE id=?`,[id]);
+      : await db.transaction(transaction=>transaction.run(`DELETE FROM ${table} WHERE id=?`,[id]));
     if(!changed)fail(404,'データがありません');
     return json(res,{ok:true});
   }
   if(m==='POST'&&!id){
-    const data=await fields(db,table,await body(req));
+    const input=await body(req);
     const newId=randomUUID();
     const time=now();
-    const record={id:newId,...data,created_at:time,updated_at:time};
-    const keys=Object.keys(record);
-    await db.run(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(()=>'?').join(',')})`,Object.values(record));
+    await db.transaction(async transaction=>{
+      const data=await fields(transaction,table,input);
+      if(table==='tasks'&&data.status==='done')data.completed_at=time;
+      const record={id:newId,...data,created_at:time,updated_at:time};
+      const keys=Object.keys(record);
+      await transaction.run(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(()=>'?').join(',')})`,Object.values(record));
+      if(table==='tasks'){
+        await saveTaskDetails(transaction,newId,input);
+        await assertTaskCompletion(transaction);
+      }
+    });
     return json(res,{id:newId},201);
   }
   if(m==='PUT'&&id){
     const input=await body(req);
-    const data=await fields(db,table,input);
-    const assignments=Object.keys(data).map(key=>key+'=?').join(',');
     const version=note?integer(input.version,1,2147483646,0):0;
-    const changed=await db.run(`UPDATE ${table} SET ${assignments},updated_at=?${note?',version=version+1':''} WHERE id=?${note?' AND version=? AND deleted_at IS NULL':''}`,[
-      ...Object.values(data),now(),id,...(note?[version]:[]),
-    ]);
-    if(!changed)fail(note?409:404,note?'ノートが変更されています。再読み込みしてください。':'データがありません');
+    await db.transaction(async transaction=>{
+      const data=await fields(transaction,table,input);
+      const time=now();
+      if(table==='tasks'){
+        const [current]=await transaction.all<{completed_at:string|null}>('SELECT completed_at FROM tasks WHERE id=?',[id]);
+        data.completed_at=data.status==='done'?current?.completed_at??time:null;
+      }
+      const assignments=Object.keys(data).map(key=>key+'=?').join(',');
+      const changed=await transaction.run(`UPDATE ${table} SET ${assignments},updated_at=?${note?',version=version+1':''} WHERE id=?${note?' AND version=? AND deleted_at IS NULL':''}`,[
+        ...Object.values(data),time,id,...(note?[version]:[]),
+      ]);
+      if(!changed)fail(note?409:404,note?'ノートが変更されています。再読み込みしてください。':'データがありません');
+      if(table==='tasks'){
+        await saveTaskDetails(transaction,id,input);
+        await assertTaskCompletion(transaction);
+      }
+    });
     return json(res,{ok:true});
   }
 }

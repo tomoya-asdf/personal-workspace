@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Queries } from '../database/connection.ts';
+import type { Db } from '../database/connection.ts';
 
 export interface RequestContext {
-  db: Queries;
+  db: Db;
   req: IncomingMessage;
   res: ServerResponse;
   url: URL;

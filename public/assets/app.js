@@ -5,6 +5,15 @@ import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, tod
 import { download, exportIcs } from './export.js';
 import { markdown } from './notes/markdown.js';
 import { folderPath, inFolder, renderNotes, renderTrash } from './notes/view.js';
+import { projectForm, projectPicker, renderProjects } from './project-view.js';
+import { checklistRow, seriesForm, seriesHistory, seriesPanel, taskPlanningFields, taskPlanningInput } from './task-planning.js';
+const emptyState = () => ({ projects: [], task_series: [], tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' });
+const todayInTokyo = () => new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+let selectedProject = '';
+let effortPeriod = 'week';
+let effortDate = todayInTokyo();
+let report = null;
+let effortRequest = 0;
 const app = document.querySelector('#app'), dialog = document.querySelector('#editor'), toast = document.querySelector('#toast');
 const kioskMode = location.pathname === '/kiosk';
 const linkedNote = kioskMode ? '' : new URLSearchParams(location.search).get('note') || '';
@@ -17,11 +26,11 @@ let rich;
 let dragging = false;
 let boardMode = false;
 let calendarTrayOpen = true;
-let state = { tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' }, view = linkedNote ? 'notes' : 'home', selectedDate = new Date(), filter = 'all', search = '', devices = [], noteId = '', timerOffset = 0, authenticated = false, busy = false, lastSync = 0, toastTimer = 0, requestSeq = 0;
+let state = emptyState(), view = linkedNote ? 'notes' : 'home', selectedDate = new Date(), filter = 'all', search = '', devices = [], noteId = '', timerOffset = 0, authenticated = false, busy = false, lastSync = 0, toastTimer = 0, requestSeq = 0;
 const statusNames = { todo: '未着手', doing: '進行中', done: '完了' };
 const priorityNames = { low: '低', normal: '普通', high: '高' };
-const names = { home: 'ホーム', calendar: 'カレンダー', tasks: 'タスク', notes: 'ノート', focus: '集中タイマー', kiosk: 'Kiosk端末', settings: '設定' };
-const glyph = { home: '⌂', calendar: '▦', tasks: '☑', notes: '▤', focus: '◷', kiosk: '▣', settings: '⚙' };
+const names = { home: 'ホーム', projects: 'プロジェクト', calendar: 'カレンダー', tasks: 'タスク', notes: 'ノート', focus: '集中タイマー', kiosk: 'Kiosk端末', settings: '設定' };
+const glyph = { home: '⌂', projects: '◫', calendar: '▦', tasks: '☑', notes: '▤', focus: '◷', kiosk: '▣', settings: '⚙' };
 const colorClass = (v) => ['blue', 'green', 'purple', 'orange', 'red'].includes(v) ? v : 'blue';
 const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const duration = (s) => `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
@@ -34,7 +43,10 @@ function logoutView() {
     authenticated = false;
     kioskState = null;
     closeTrash();
-    state = { tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' };
+    state = emptyState();
+    report = null;
+    selectedProject = '';
+    effortRequest++;
     app.innerHTML = `<main class="login"><div class="login-card">
     <header class="login-header"><img class="login-mark" src="/icon.svg" alt="" width="48" height="48"><div>
       <h1>${kioskMode ? '端末を登録' : 'Personal Workspace'}</h1>${version ? `<small>v${esc(version)}</small>` : ''}
@@ -63,15 +75,18 @@ async function refresh(render = true) {
         if (seq !== requestSeq)
             return;
         const changed = !render && (!authenticated || day(new Date(state.server_now)) !== day(new Date(next.server_now))
-            || JSON.stringify([state.tasks, state.events, state.notes, state.history, state.timer?.id, state.timer?.status])
-                !== JSON.stringify([next.tasks, next.events, next.notes, next.history, next.timer?.id, next.timer?.status]));
+            || JSON.stringify([state.tasks, state.events, state.notes, state.history, state.projects, state.task_series, state.timer?.id, state.timer?.status])
+                !== JSON.stringify([next.tasks, next.events, next.notes, next.history, next.projects, next.task_series, next.timer?.id, next.timer?.status]));
         state = next;
         authenticated = true;
         openLinkedNote();
         timerOffset = Date.parse(next.server_now) - Date.now();
         lastSync = Date.now();
-        if (!dialog.open && (render || changed))
+        if (!dialog.open && (render || changed)) {
             renderApp();
+            if (view === 'projects')
+                await loadEffort();
+        }
     }
     catch (e) {
         if (seq !== requestSeq)
@@ -102,12 +117,22 @@ async function loadTrash() {
     trashedNotes = notes;
     renderApp();
 }
+async function loadEffort() {
+    const request = ++effortRequest;
+    const params = new URLSearchParams({ period: effortPeriod, date: effortDate });
+    const result = await api('/effort?' + params);
+    if (request !== effortRequest || !authenticated || view !== 'projects')
+        return;
+    report = result;
+    if (!dialog.open)
+        renderApp();
+}
 function renderApp() { if (!authenticated)
     return; if (kioskMode) {
     renderKiosk();
     void vendor?.enhance(app);
     return;
-} const pages = { home: home, calendar: calendar, tasks: tasks, notes: () => trashedNotes ? renderTrash(trashedNotes) : renderNotes({ notes: state.notes, tasks: state.tasks, search, noteId, noteFolder, missingNote, expandedFolders }), focus: focus, kiosk: devicePage, settings: settings }; app.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k => `<button class="nav-item ${view === k ? 'selected' : ''}" ${view === k ? 'aria-current="page"' : ''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`; updateClock(); void vendor?.enhance(app); }
+} const pages = { home: home, projects: () => renderProjects(state, selectedProject, report, effortPeriod, effortDate), calendar: calendar, tasks: tasks, notes: () => trashedNotes ? renderTrash(trashedNotes) : renderNotes({ notes: state.notes, tasks: state.tasks, search, noteId, noteFolder, missingNote, expandedFolders }), focus: focus, kiosk: devicePage, settings: settings }; app.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k => `<button class="nav-item ${view === k ? 'selected' : ''}" ${view === k ? 'aria-current="page"' : ''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`; updateClock(); void vendor?.enhance(app); }
 function categoryOptions(records) {
     return [...new Set(records.map(r => String(r.category ?? '')).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ja'));
 }
@@ -138,7 +163,12 @@ function dayEvents(d, events = state.events) {
 function eventOn(e, d) { if (e.all_day)
     return e.start_at <= d && d < e.end_at; const start = fromDay(d); const end = new Date(start); end.setDate(end.getDate() + 1); return Date.parse(e.start_at) < end.getTime() && Date.parse(e.end_at) > start.getTime(); }
 function eventRow(e, edit = true) { return `<div class="event-row ${colorClass(e.color)}"><div class="event-time">${e.all_day ? '終日' : esc(localTime(e.start_at))}</div><div class="grow"><strong>${esc(e.title)}</strong><small>${e.all_day ? '' : esc(localTime(e.start_at)) + ' – ' + esc(localTime(e.end_at)) + ' ・ '}${esc(e.category || '未分類')}</small></div>${edit ? button('編集', 'edit-event', e.id, 'ghost') : ''}</div>`; }
-function taskRow(t, edit = true) { return `<div class="task-row" ${edit ? `draggable="true" data-task="${esc(t.id)}"` : ""}><button class="check ${t.status === 'done' ? 'checked' : ''}" data-act="${edit ? 'toggle-task' : ''}" data-id="${esc(t.id)}" ${edit ? '' : 'disabled'} aria-label="完了切替">${t.status === 'done' ? '✓' : ''}</button><div class="grow"><strong class="${t.status === 'done' ? 'strike' : ''}">${esc(t.title)}</strong><small>${esc(t.category || '未分類')}${t.due_date ? ' ・ ' + esc(t.due_date) : ''} ${'kiosk' in t && t.kiosk ? ' ・ Kiosk' : ''}${edit && 'estimate_minutes' in t && t.estimate_minutes ? ' ・ 見積 ' + t.estimate_minutes + '分' : ''}${edit && state.history.some(h => h.task_id === t.id && h.kind === 'focus') ? ' ・ 実績 ' + duration(state.history.filter(h => h.task_id === t.id && h.kind === 'focus').reduce((sum, h) => sum + h.elapsed_seconds, 0)) : ''}</small></div><span class="pill ${t.priority === 'high' ? 'urgent' : ''}">${priorityNames[t.priority] || ''}</span>${edit ? button('集中', 'start-task', t.id, 'ghost') + button('編集', 'edit-task', t.id, 'ghost') : ''}</div>`; }
+function taskProgress(task) {
+    if (!task.checklist.length && !task.subtask_count)
+        return '';
+    return ' ・ 進捗 ' + task.progress + '%';
+}
+function taskRow(t, edit = true) { return `<div class="task-row" ${edit ? `draggable="true" data-task="${esc(t.id)}"` : ""}><button class="check ${t.status === 'done' ? 'checked' : ''}" data-act="${edit ? 'toggle-task' : ''}" data-id="${esc(t.id)}" ${edit ? '' : 'disabled'} aria-label="完了切替">${t.status === 'done' ? '✓' : ''}</button><div class="grow"><strong class="${t.status === 'done' ? 'strike' : ''}">${esc(t.title)}</strong><small>${esc(t.category || '未分類')}${t.due_date ? ' ・ ' + esc(t.due_date) : ''}${'progress' in t ? taskProgress(t) : ''} ${'kiosk' in t && t.kiosk ? ' ・ Kiosk' : ''}${edit && 'estimate_minutes' in t && t.estimate_minutes ? ' ・ 見積 ' + t.estimate_minutes + '分' : ''}${edit && state.history.some(h => h.task_id === t.id && h.kind === 'focus') ? ' ・ 実績 ' + duration(state.history.filter(h => h.task_id === t.id && h.kind === 'focus').reduce((sum, h) => sum + h.elapsed_seconds, 0)) : ''}</small></div><span class="pill ${t.priority === 'high' ? 'urgent' : ''}">${priorityNames[t.priority] || ''}</span>${edit ? button('集中', 'start-task', t.id, 'ghost') + button('編集', 'edit-task', t.id, 'ghost') : ''}</div>`; }
 function home() { const open = categoryRows(state.tasks, 'home').filter(t => t.status !== 'done'), due = open.filter(t => t.due_date && t.due_date <= today()), events = dayEvents(today(), categoryRows(state.events, 'home')), seconds = categoryHistory('home').filter(h => h.kind === 'focus' && h.ended_at && day(new Date(h.ended_at)) === today()).reduce((s, h) => s + h.elapsed_seconds, 0); return `<div class="view-tools">${categoryFilter('home', [...state.tasks, ...state.events])}<div class="row">${button('＋ 予定追加', 'new-event')}${button('＋ タスク追加', 'new-task', '', 'primary')}</div></div><div class="stats"><div class="stat"><span>未完了タスク</span><strong>${open.length}<small> 件</small></strong></div><div class="stat"><span>今日までの期限</span><strong>${due.length}<small> 件</small></strong></div><div class="stat"><span>今日の予定</span><strong>${events.length}<small> 件</small></strong></div><div class="stat"><span>今日の集中実績</span><strong>${duration(seconds)}</strong></div></div><div class="dashboard"><section class="panel"><div class="panel-head"><h2>今日の予定</h2>${button('＋ 予定', 'new-event')}</div>${events.map(e => eventRow(e)).join('') || empty('予定はありません')}</section><section class="panel"><div class="panel-head"><h2>次のタスク</h2>${button('すべて', 'nav', 'tasks')}</div>${open.slice().sort((a, b) => (a.due_date || '9999').localeCompare(b.due_date || '9999')).slice(0, 6).map(t => taskRow(t)).join('') || empty('タスクを追加しましょう')}</section><section class="panel">${timerCard()}</section><section class="panel"><div class="panel-head"><h2>最近のノート</h2>${button('＋ ノート', 'new-note')}</div>${state.notes.slice(0, 5).map(n => `<button class="note-row" data-act="edit-note" data-id="${esc(n.id)}"><strong>${n.pinned ? '★ ' : ''}${esc(n.title)}</strong><small>${esc(n.folder || '未分類')} ・ ${dateLabel(n.updated_at)}</small></button>`).join('') || empty('ノートはありません')}</section></div>`; }
 function calendar() { const events = categoryRows(state.events, 'calendar'), tasks = categoryRows(state.tasks, 'calendar'); const y = selectedDate.getFullYear(), m = selectedDate.getMonth(), first = new Date(y, m, 1), start = new Date(y, m, 1 - first.getDay()); let cells = ''; for (let i = 0; i < 42; i++) {
     const d = new Date(start);
@@ -146,7 +176,7 @@ function calendar() { const events = categoryRows(state.events, 'calendar'), tas
     const ds = day(d), es = dayEvents(ds, events);
     cells += `<div data-drop-date="${ds}" class="cal-cell ${d.getMonth() !== m ? 'outside' : ''} ${ds === today() ? 'is-today' : ''}"><button class="day-number" data-act="new-event" data-id="${ds}" aria-label="${ds} に予定追加">${d.getDate()}</button>${es.slice(0, 3).map(e => `<button class="cal-event ${colorClass(e.color)}" data-act="edit-event" data-id="${esc(e.id)}">${e.all_day ? '' : esc(localTime(e.start_at)) + ' '}${e.repeat_rule && e.repeat_rule !== 'none' ? '↻ ' : ''}${esc(e.title)}</button>`).join('')}${es.length > 3 ? `<small>ほか ${es.length - 3} 件</small>` : ''}</div>`;
 } const monthStart = day(first), monthEnd = day(new Date(y, m + 1, 1)); const monthEvents = occurrences(events, first, new Date(y, m + 1, 1)); return `<section class="panel calendar-panel"><div class="panel-head"><div class="row">${button('‹', 'month-prev')}<h2>${y}年 ${m + 1}月</h2>${button('›', 'month-next')}${button('今日', 'month-today')}</div>${button('＋ 予定追加', 'new-event', '', 'primary')}</div><div class="view-tools">${categoryFilter('calendar', [...state.events, ...state.tasks])}</div><details class="calendar-tray" ${calendarTrayOpen ? 'open' : ''}><summary>タスクを予定に追加</summary><div class="drag-tray">${tasks.filter(t => t.status !== 'done').map(t => `<button draggable="true" data-task="${esc(t.id)}" data-act="schedule-task" data-id="${esc(t.id)}" class="drag-task">⠿ ${esc(t.title)}</button>`).join('') || '<small>該当する未完了タスクはありません</small>'}</div><small>クリックするか、カレンダーの日付にドラッグしてください。</small></details><div class="calendar-grid">${['日', '月', '火', '水', '木', '金', '土'].map(d => `<div class="weekday">${d}</div>`).join('')}${cells}</div></section><section class="panel"><div class="panel-head"><h2>月内の予定一覧</h2></div>${monthEvents.filter(e => { const s = e.all_day ? e.start_at : day(new Date(e.start_at)); const end = e.all_day ? e.end_at : day(new Date(e.end_at)); return s < monthEnd && end >= monthStart; }).map(e => `<div class="event-list-date"><small>${esc(e.all_day ? e.start_at : day(new Date(e.start_at)))}</small>${eventRow(e)}</div>`).join('') || empty('予定はありません')}</section>`; }
-function tasks() { const list = categoryRows(state.tasks, 'tasks').filter(t => (filter === 'all' || t.status === filter) && `${t.title} ${t.description} ${t.category}`.toLowerCase().includes(search.toLowerCase())); return `<section class="panel"><div class="panel-head"><div class="tabs">${[['all', 'すべて'], ['todo', '未着手'], ['doing', '進行中'], ['done', '完了']].map(([k, v]) => button(v, 'filter', k, filter === k ? 'active' : 'ghost')).join('')}</div>${button(boardMode ? '一覧' : 'カンバン', 'board-mode')}${button('＋ タスク追加', 'new-task', '', 'primary')}</div><div class="view-tools">${categoryFilter('tasks', state.tasks)}<label>検索<input class="search" id="search" value="${esc(search)}" placeholder="タスク名・説明"></label></div><div id="task-list">${boardMode ? `<div class="kanban">${Object.entries(statusNames).map(([status, label]) => `<section class="kanban-col" data-drop-status="${status}"><h3>${label} <span class="pill">${list.filter(t => t.status === status).length}</span></h3>${list.filter(t => t.status === status).map(t => `<article class="kanban-card" draggable="true" data-task="${esc(t.id)}"><strong>${esc(t.title)}</strong><small>${esc(t.category || '未分類')} ・ ${esc(t.due_date || '期限なし')} ・ ${priorityNames[t.priority]}</small><div class="row">${button('編集', 'edit-task', t.id, 'ghost')}${button('集中', 'start-task', t.id, 'ghost')}</div><select data-board-task="${esc(t.id)}" aria-label="状態を変更">${Object.entries(statusNames).map(([v, n]) => `<option value="${v}" ${status === v ? 'selected' : ''}>${n}</option>`).join('')}</select></article>`).join('') || empty('タスクなし')}</section>`).join('')}</div>` : list.map(t => taskRow(t)).join('') || empty('該当するタスクはありません')}</div></section>`; }
+function tasks() { const list = categoryRows(state.tasks, 'tasks').filter(t => (filter === 'all' || t.status === filter) && `${t.title} ${t.description} ${t.category}`.toLowerCase().includes(search.toLowerCase())); return `<section class="panel"><div class="panel-head"><div class="tabs">${[['all', 'すべて'], ['todo', '未着手'], ['doing', '進行中'], ['done', '完了']].map(([k, v]) => button(v, 'filter', k, filter === k ? 'active' : 'ghost')).join('')}</div>${button(boardMode ? '一覧' : 'カンバン', 'board-mode')}${button('＋ タスク追加', 'new-task', '', 'primary')}</div><div class="view-tools">${categoryFilter('tasks', state.tasks)}<label>検索<input class="search" id="search" value="${esc(search)}" placeholder="タスク名・説明"></label></div><div id="task-list">${boardMode ? `<div class="kanban">${Object.entries(statusNames).map(([status, label]) => `<section class="kanban-col" data-drop-status="${status}"><h3>${label} <span class="pill">${list.filter(t => t.status === status).length}</span></h3>${list.filter(t => t.status === status).map(t => `<article class="kanban-card" draggable="true" data-task="${esc(t.id)}"><strong>${esc(t.title)}</strong><small>${esc(t.category || '未分類')} ・ ${esc(t.due_date || '期限なし')} ・ ${priorityNames[t.priority]}${taskProgress(t)}</small><div class="row">${button('編集', 'edit-task', t.id, 'ghost')}${button('集中', 'start-task', t.id, 'ghost')}</div><select data-board-task="${esc(t.id)}" aria-label="状態を変更">${Object.entries(statusNames).map(([v, n]) => `<option value="${v}" ${status === v ? 'selected' : ''}>${n}</option>`).join('')}</select></article>`).join('') || empty('タスクなし')}</section>`).join('')}</div>` : list.map(t => taskRow(t)).join('') || empty('該当するタスクはありません')}</div></section>${seriesPanel(state.task_series, state.projects)}`; }
 function expandFolder(path) {
     while (path) {
         expandedFolders.add(path);
@@ -174,7 +204,7 @@ function focus() {
     const history = categoryHistory('focus');
     return `<div class="view-tools">${categoryFilter('focus', state.tasks)}</div>
     <div class="dashboard"><section class="panel">${timerCard()}
-      <form id="custom-timer" class="inline-form">
+      <form id="custom-timer" class="inline-form">${projectPicker(state.projects)}
         <label>タスク<select name="task_id"><option value="">指定なし</option>
           ${tasks.map(t => `<option value="${esc(t.id)}">${esc(t.title)}</option>`).join('')}
         </select></label>
@@ -222,7 +252,7 @@ function categoryField(value) {
         + `<div id="custom-category" ${existing ? 'hidden' : ''}>${field('新しいカテゴリ', 'category-custom', existing ? '' : value, 'text', `maxlength="100" ${existing ? 'disabled' : 'required'}`)}</div>`;
 }
 function taskSelect(id) { return select('関連タスク', 'task_id', [['', 'なし'], ...state.tasks.map(t => [t.id, t.title])], id || ''); }
-function editor(table, id = '', date = '', task = '') {
+function editor(table, id = '', date = '', task = '', defaultProject = '') {
     rich?.destroy();
     rich = undefined;
     const record = state[table].find(r => r.id === id);
@@ -230,7 +260,7 @@ function editor(table, id = '', date = '', task = '') {
     let html = field('タイトル', 'title', record?.title || linked?.title, 'text', 'required maxlength="200"');
     if (table === 'tasks') {
         const item = state.tasks.find(r => r.id === id);
-        html += `<div class="form-grid">${select('状態', 'status', Object.entries(statusNames), item?.status || 'todo')}${select('優先度', 'priority', Object.entries(priorityNames), item?.priority || 'normal')}${field('期限', 'due_date', item?.due_date, 'date')}${field('見積時間（分）', 'estimate_minutes', item?.estimate_minutes || 0, 'number', 'min="0" max="100000"')}${categoryField(item?.category ?? categoryFilters[view]?.value ?? '')}</div>${area('説明', 'description', item?.description)}`;
+        html += `<div class="form-grid">${select('状態', 'status', Object.entries(statusNames), item?.status || 'todo')}${select('優先度', 'priority', Object.entries(priorityNames), item?.priority || 'normal')}${field('期限', 'due_date', item?.due_date, 'date')}${field('予定工数（分）', 'estimate_minutes', item?.estimate_minutes || 0, 'number', 'min="0" max="100000"')}${categoryField(item?.category ?? categoryFilters[view]?.value ?? '')}</div>${area('説明', 'description', item?.description)}${taskPlanningFields(state.tasks, item)}`;
     }
     if (table === 'events') {
         const item = state.events.find(r => r.id === id);
@@ -244,7 +274,7 @@ function editor(table, id = '', date = '', task = '') {
         const item = state.notes.find(r => r.id === id);
         html += `<div class="form-grid">${field('フォルダ（例：仕事/会議）', 'folder', item?.folder ?? noteFolder ?? '', 'text', 'maxlength="100"')}${field('タグ（カンマ区切り）', 'tags', item?.tags, 'text', 'maxlength="300"')}${taskSelect(item?.task_id)}${check('ピン留め', 'pinned', item?.pinned)}</div><div class="row editor-tools">${button('Markdown', 'source-mode')}${button('リッチテキスト', 'rich-mode')}${button('太字', 'md-format', 'bold')}${button('見出し', 'md-format', 'heading')}${button('表', 'md-format', 'table')}${button('Mermaid', 'md-format', 'mermaid')}${button('数式', 'md-format', 'math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文', 'content', item?.content, 12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item?.content || '')}</div></div></div><input type="hidden" name="version" value="${item?.version || 1}">${id ? `<section class="attachment-section"><h3>添付ファイル</h3><input type="file" id="attachment-input" multiple><small>1ファイル最大10 MiB。選択すると即時保存し、本文にリンクを挿入します（本文は保存ボタンで確定）。Kioskではファイルは公開しません。</small><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る', 'note-history', id)}` : '<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;
     }
-    html += check('Kioskに表示する（端末に公開）', 'kiosk', record?.kiosk);
+    html += projectPicker(state.projects, record ? record.project_id : defaultProject || linked?.project_id) + check('Kioskに表示する（端末に公開）', 'kiosk', record?.kiosk);
     dialog.innerHTML = `<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id ? '編集' : '新規作成'} / ${table === 'tasks' ? 'タスク' : table === 'events' ? '予定' : 'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id ? `<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">${table === 'notes' ? 'ゴミ箱に移動' : '削除'}</button>` : ''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;
     dialog.showModal();
     if (table === 'notes') {
@@ -329,6 +359,74 @@ document.addEventListener('click', async (ev) => {
             renderApp();
             if (view === 'kiosk')
                 await loadDevices();
+            if (view === 'projects')
+                await loadEffort();
+        }
+        else if (a === 'project-select') {
+            selectedProject = id;
+            renderApp();
+            app.querySelector('[data-act="project-select"][aria-pressed="true"]')?.focus();
+        }
+        else if (a === 'project-add' || a === 'project-edit') {
+            dialog.innerHTML = projectForm(state.projects.find(project => project.id === id));
+            dialog.showModal();
+        }
+        else if (a === 'project-remove') {
+            if (!confirm('プロジェクトを削除しますか？ 関連データは未所属になります。'))
+                return;
+            await api('/projects/' + id, 'DELETE');
+            dialog.close();
+            selectedProject = '';
+            await refresh();
+        }
+        else if (a === 'project-add-task') {
+            editor('tasks', '', '', '', id);
+        }
+        else if (a === 'project-add-event') {
+            editor('events', '', '', '', id);
+        }
+        else if (a === 'project-add-note') {
+            editor('notes', '', '', '', id);
+        }
+        else if (a === 'project-view-note') {
+            view = 'notes';
+            closeTrash();
+            search = '';
+            pendingNote = id;
+            openLinkedNote();
+            renderApp();
+        }
+        else if (a === 'start-project-focus') {
+            await mutate('/timer/start', 'POST', { project_id: id, kind: 'focus', minutes: 25 });
+            flash('タイマーを開始しました');
+        }
+        else if (a === 'checklist-add') {
+            const list = dialog.querySelector('#task-checklist');
+            list?.insertAdjacentHTML('beforeend', checklistRow());
+            list?.lastElementChild?.querySelector('[name=check-title]')?.focus();
+        }
+        else if (a === 'checklist-remove') {
+            el.closest('.checklist-item')?.remove();
+            dialog.querySelector('[data-act=checklist-add]')?.focus();
+        }
+        else if (a === 'series-add') {
+            dialog.innerHTML = seriesForm(state.projects, todayInTokyo());
+            dialog.showModal();
+        }
+        else if (a === 'series-history') {
+            const series = state.task_series.find(item => item.id === id);
+            if (!series)
+                return;
+            dialog.innerHTML = seriesHistory(series, state.tasks);
+            dialog.showModal();
+        }
+        else if (a === 'series-edit-occurrence') {
+            editor('tasks', id);
+        }
+        else if (a === 'series-toggle') {
+            const series = state.task_series.find(item => item.id === id);
+            if (series)
+                await mutate('/task-series/' + id, 'PUT', { enabled: !series.enabled });
         }
         else if (a === 'refresh') {
             await refresh();
@@ -458,68 +556,101 @@ document.addEventListener('click', async (ev) => {
         flash(errorMessage(e), true);
     }
 });
-document.addEventListener('submit', async (ev) => { ev.preventDefault(); const f = ev.target; if (f.dataset.pending)
-    return; f.dataset.pending = '1'; try {
-    if (f.id === 'edit-form')
-        syncRich();
-    const data = {};
-    for (const [key, value] of new FormData(f)) {
-        if (typeof value === 'string')
-            data[key] = value;
-    }
-    if (f.id === 'login-form') {
-        await api(kioskMode ? '/kiosk/pair' : '/login', 'POST', kioskMode ? { code: data.credential } : { password: data.credential });
-        await refresh();
-    }
-    else if (f.id === 'edit-form') {
-        const table = f.dataset.table, id = f.dataset.id;
-        const { 'category-choice': categoryChoice, 'category-custom': customCategory, ...fields } = data;
-        const payload = { ...fields, kiosk: data.kiosk === 'on' };
-        if (typeof categoryChoice === 'string')
-            payload.category = categoryChoice === 'custom' ? String(customCategory ?? '').trim() : categoryChoice.slice('category:'.length);
-        if (table === 'notes')
-            payload.pinned = data.pinned === 'on';
-        if (table === 'events') {
-            payload.all_day = data.all_day === 'on';
-            if (!payload.all_day) {
-                payload.start_at = new Date(String(payload.start_at)).toISOString();
-                payload.end_at = new Date(String(payload.end_at)).toISOString();
+document.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    if (f.dataset.pending)
+        return;
+    f.dataset.pending = '1';
+    try {
+        if (f.id === 'edit-form')
+            syncRich();
+        const data = {};
+        for (const [key, value] of new FormData(f)) {
+            if (typeof value === 'string')
+                data[key] = value;
+        }
+        if (f.id === 'login-form') {
+            await api(kioskMode ? '/kiosk/pair' : '/login', 'POST', kioskMode ? { code: data.credential } : { password: data.credential });
+            await refresh();
+        }
+        else if (f.id === 'edit-form') {
+            const table = f.dataset.table, id = f.dataset.id;
+            const { 'category-choice': categoryChoice, 'category-custom': customCategory, ...fields } = data;
+            const payload = { ...fields, kiosk: data.kiosk === 'on' };
+            if (table === 'tasks')
+                Object.assign(payload, taskPlanningInput(f));
+            if (typeof categoryChoice === 'string')
+                payload.category = categoryChoice === 'custom' ? String(customCategory ?? '').trim() : categoryChoice.slice('category:'.length);
+            if (table === 'notes')
+                payload.pinned = data.pinned === 'on';
+            if (table === 'events') {
+                payload.all_day = data.all_day === 'on';
+                if (!payload.all_day) {
+                    payload.start_at = new Date(String(payload.start_at)).toISOString();
+                    payload.end_at = new Date(String(payload.end_at)).toISOString();
+                }
             }
+            const result = id ? { id } : await api('/' + table, 'POST', payload);
+            if (id)
+                await api('/' + table + '/' + id, 'PUT', payload);
+            if (table === 'notes') {
+                missingNote = false;
+                noteId = id || result.id;
+                const path = folderPath(String(data.folder ?? ''));
+                if (noteFolder !== null && !inFolder(path, noteFolder))
+                    noteFolder = path;
+                expandFolder(path);
+                search = '';
+            }
+            dialog.close();
+            await refresh();
+            flash('保存しました');
         }
-        const result = id ? { id } : await api('/' + table, 'POST', payload);
-        if (id)
-            await api('/' + table + '/' + id, 'PUT', payload);
-        if (table === 'notes') {
-            missingNote = false;
-            noteId = id || result.id;
-            const path = folderPath(String(data.folder ?? ''));
-            if (noteFolder !== null && !inFolder(path, noteFolder))
-                noteFolder = path;
-            expandFolder(path);
-            search = '';
+        else if (f.id === 'project-form') {
+            const id = f.dataset.id;
+            if (id) {
+                await api('/projects/' + id, 'PUT', data);
+                selectedProject = id;
+            }
+            else {
+                const created = await api('/projects', 'POST', data);
+                selectedProject = created.id;
+            }
+            dialog.close();
+            await refresh();
+            flash('保存しました');
         }
-        dialog.close();
-        await refresh();
-        flash('保存しました');
+        else if (f.id === 'series-form') {
+            await api('/task-series', 'POST', data);
+            dialog.close();
+            await refresh();
+            flash('繰り返しタスクを追加しました');
+        }
+        else if (f.id === 'effort-form') {
+            effortPeriod = data.period === 'month' ? 'month' : 'week';
+            effortDate = data.date;
+            await loadEffort();
+        }
+        else if (f.id === 'device-form') {
+            const d = await api('/devices', 'POST', data);
+            const el = document.querySelector('#pair-code');
+            if (el)
+                el.innerHTML = `<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;
+            f.reset();
+            await loadDevices();
+        }
+        else if (f.id === 'custom-timer') {
+            await mutate('/timer/start', 'POST', { ...data, kind: 'focus' });
+        }
     }
-    else if (f.id === 'device-form') {
-        const d = await api('/devices', 'POST', data);
-        const el = document.querySelector('#pair-code');
-        if (el)
-            el.innerHTML = `<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;
-        f.reset();
-        await loadDevices();
+    catch (e) {
+        flash(errorMessage(e), true);
     }
-    else if (f.id === 'custom-timer') {
-        await mutate('/timer/start', 'POST', { ...data, kind: 'focus' });
+    finally {
+        delete f.dataset.pending;
     }
-}
-catch (e) {
-    flash(errorMessage(e), true);
-}
-finally {
-    delete f.dataset.pending;
-} });
+});
 document.addEventListener('toggle', ev => { const details = ev.target; if (details.isConnected && details.matches('.calendar-tray'))
     calendarTrayOpen = details.open; }, true);
 document.addEventListener('compositionend', ev => { const el = ev.target; if (el.id === 'search')

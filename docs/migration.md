@@ -1,5 +1,75 @@
 # 更新・バックアップ・復元
 
+## 既存VPSをv0.2.4に更新
+
+LinuxのVPSでDocker ComposeとPostgreSQLを使用している場合は、稼働中のリポジトリのディレクトリで以下を実行します。`-p`、`-f`、`--env-file` を指定して運用している場合は、すべてのComposeコマンドに同じ指定を付けます。既存の `.env`、DBボリューム、HTTPSの設定を引き継ぎます。DBボリュームを削除する `docker compose down -v` は実行しないでください。
+
+### 更新対象の確認とビルド
+
+```sh
+git status --short
+docker compose ps
+old_rev="$(git rev-parse HEAD)"
+db_name="$(docker compose exec -T app printenv PGDATABASE)"
+test -n "$db_name"
+git fetch origin
+new_rev="$(git rev-parse origin/main)"
+git show "${new_rev}:package.json" | sed -n '1,5p'
+```
+
+作業ツリーにローカル変更がある場合は先に内容を確認します。リモートのバージョンが `0.2.4` であることを確認し、更新対象を取り込みます。ビルド中は既存のアプリが動作します。
+
+```sh
+git merge --ff-only "$new_rev" && docker compose build app
+```
+
+### 更新直前のバックアップと再起動
+
+アプリを停止してから新規ファイルへバックアップを保存します。この間はアプリが一時停止します。バックアップの取得と確認が通れば、新版のコンテナを起動します。
+
+```sh
+umask 077
+mkdir -p "$HOME/workspace-upgrade"
+backup="$(mktemp "$HOME/workspace-upgrade/pre-v024.XXXXXXXX.dump")"
+(
+  set -eu
+  test -n "$old_rev" && test -n "$db_name" && test -n "$backup" || exit 1
+  docker compose stop app
+  docker compose exec -T db pg_dump -U workspace --format=custom --dbname="$db_name" > "$backup"
+  test -s "$backup"
+  docker compose exec -T db pg_restore --list < "$backup" > /dev/null
+  printf 'previous revision: %s\nbackup: %s\n' "$old_rev" "$backup"
+  docker compose up -d --no-build --no-deps --wait --wait-timeout 180 app
+)
+```
+
+ダンプの取得または確認が失敗した場合は、更新を中断して `docker compose start app` で停止したコンテナを再開します。起動時にDBマイグレーションを適用します。正常に起動したら、コンテナ内の `/health` が `{"ok":true,"version":"0.2.4"}` を返すことと、既存のノートや添付が表示できることを確認します。
+
+```sh
+docker compose ps
+docker compose exec -T app node -e "fetch('http://127.0.0.1:8080/health').then(async r => { if (!r.ok) process.exitCode = 1; console.log(await r.text()); })"
+docker compose logs --tail=50 app
+```
+
+### 切り戻し
+
+更新後に旧版へ戻す場合は、更新前のダンプを新しいDBに復元し、控えた旧コミットと組み合わせます。更新後に行った編集は更新前のダンプに含まれません。移行済みのDBも後から確認できるよう保持します。
+
+```sh
+restore_db="workspace_rollback_$(date -u +%Y%m%d%H%M%S)"
+(
+  set -eu
+  test -s "$backup"
+  docker compose stop app
+  docker compose exec -T db createdb -U workspace "$restore_db"
+  docker compose exec -T db pg_restore -U workspace --exit-on-error --dbname="$restore_db" < "$backup"
+  git switch --detach "$old_rev"
+  printf 'PGDATABASE=%s\n' "$restore_db"
+)
+```
+
+復元に成功したら、稼働時に使っている `.env` の `PGDATABASE` を表示された復元先に変更し、`docker compose up -d --build --no-deps --wait --wait-timeout 180 app` で旧版を起動します。環境変数で `PGDATABASE` を上書きして運用している場合は、その設定を変更します。
+
 ## v0.1.0 / v0.2.0から更新
 
 1. 実行中のバージョン、Composeのプロジェクト名とボリューム、または `SQLITE_PATH` を控え、完全バックアップを取得します。

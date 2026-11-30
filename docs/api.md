@@ -9,7 +9,7 @@
 | `GET /health` | 200 `{ok, version}`。DB疎通確認 |
 | `POST /api/login` | `{password}` → 200 `{ok:true}`。管理Cookieの有効期間は14日 |
 | `POST /api/logout` | 管理セッションを失効 → 200 `{ok:true}` |
-| `GET /api/state` | 200 `{tasks, events, notes, timer, history, server_now}`。ゴミ箱のノートを除く |
+| `GET /api/state` | 200 `{projects, task_series, tasks, events, notes, timer, history, server_now}`。ゴミ箱のノートを除く |
 | `GET /api/watch` | 200 `{tasks, events, timer, history, server_now}`。期限付きの未完了タスク、予定、稼働中タイマー、完了履歴 |
 | `GET /api/export` | 200。形式は `personal-workspace/2`。通常一覧のノートとその履歴・添付メタデータを含む |
 | `POST /api/{tasks,events,notes}` | 下記の項目 → 201 `{id}` |
@@ -33,6 +33,14 @@
 | `POST /api/kiosk/pair` | `{code}` → 200 `{ok:true}` とKiosk Cookie |
 | `GET /api/kiosk/state` | 200 `{device, tasks, events, notes, server_now}`。公開対象のデータを返す |
 | `POST /api/kiosk/logout` | 端末登録を失効 → 200 `{ok:true}` |
+| `GET /api/projects` | 200。プロジェクトの配列 |
+| `POST /api/projects` | `{name, description?}` → 201 `{id}`。名前は100文字、説明は5000文字まで |
+| `PUT /api/projects/:id` | `{name, description?}` → 200 `{ok:true}` |
+| `DELETE /api/projects/:id` | 200 `{ok:true}`。関連レコードの `project_id` を解除 |
+| `GET /api/task-series` | 200。繰り返し設定の配列 |
+| `POST /api/task-series` | `{title, first_due_date, repeat_rule?, repeat_until?, description?, priority?, category?, project_id?, estimate_minutes?}` → 201 `{id}` |
+| `PUT /api/task-series/:id` | `{enabled: boolean}` → 200 `{ok:true}`。停止または再開 |
+| `GET /api/effort?period=week&date=YYYY-MM-DD` | 200 `{start_date, end_date, rows}`。期間は `week` または `month`、日付の既定は日本時間の当日 |
 
 ## レコードの入力
 
@@ -42,6 +50,14 @@
 - ノートには `content`（250000文字以内）、`folder`（100文字以内、階層は `/` 区切り）、`tags`（300文字以内）、`task_id`、`pinned` を指定できます。作成時の `version` は1です。ゴミ箱への移動と復元ではノートの版番号を維持し、編集履歴の復元では版番号を増やします。
 
 タスク・予定の `category` は100文字以内で、空文字は未分類です。更新時に `category` を省略すると現在の値を保持します。Kioskでは表示対象のレコードのカテゴリを取得できます。
+
+### プロジェクト、依存関係、繰り返し
+
+- タスク・予定・ノートは任意の `project_id` を持ちます。更新時の省略は既存の所属を維持し、`null` または空文字で解除します。タイマー開始時は、関連タスクの所属またはタスク未所属時に指定した `project_id` をセッションに保存します。
+- タスクの `parent_id` は親タスク1件、`predecessor_ids` は先行タスクIDの配列、`checklist` は `{title, completed}` の配列です。先行タスクとチェック項目は各100件まで指定できます。省略した項目を維持し、空配列で解除します。循環する依存関係や、子・先行・チェック項目に未完了が残るタスクの完了は409を返します。
+- タスクのレスポンスには `progress`（0〜100の整数）、`subtask_count`、`completed_at`（未完了は `null`）を含みます。サブタスクとチェック項目がある場合は、それぞれの進捗の平均を四捨五入します。サブタスク・チェック項目がないタスクは未完了が0%、完了が100%です。
+- 繰り返し設定の `repeat_rule` は `daily`、`weekly`、`monthly` です。月ごとの同じ日を期限にし、その日がない月は月末にします。`repeat_until` は終了日を含みます。各回は独立したタスクで、`series_id`、`occurrence_date`、各回の完了状態・完了日時を持ちます。停止中に過ぎた日は、再開時に飛ばします。
+- 工数レポートの `rows` は `{project_id, project_name, planned_minutes, actual_seconds, completed_tasks}` の配列です。未所属行のプロジェクト項目は `null` です。期間は日本時間で月曜始まりの週、または月初始まりの月で、`end_date` を含みません。予定工数は範囲内が期限のタスク（期限なしは作成日）、実績は範囲内に終了した集中セッションの経過時間、完了数は範囲内に完了したタスクで集計します。
 
 ## エラー
 

@@ -10,15 +10,72 @@ interface RecordDates {
   kiosk: Flag;
   created_at: string;
   updated_at: string;
+  project_id: string | null;
 }
 
-export interface Task extends RecordDates {
+export interface ChecklistItem {
+  title: string;
+  completed: Flag;
+}
+
+export interface TaskRecord extends RecordDates {
   description: string;
   status: TaskStatus;
   priority: Priority;
   due_date: string | null;
   estimate_minutes: number;
   category: string;
+  parent_id: string | null;
+  series_id: string | null;
+  occurrence_date: string | null;
+  completed_at: string | null;
+}
+
+export interface Task extends TaskRecord {
+  checklist: ChecklistItem[];
+  predecessor_ids: string[];
+  subtask_count: number;
+  progress: number;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type TaskRepeatRule = 'daily' | 'weekly' | 'monthly';
+
+export interface TaskSeries {
+  id: string;
+  title: string;
+  description: string;
+  priority: Priority;
+  estimate_minutes: number;
+  category: string;
+  project_id: string | null;
+  repeat_rule: TaskRepeatRule;
+  first_due_date: string;
+  repeat_until: string | null;
+  next_index: number;
+  enabled: Flag;
+  created_at: string;
+}
+
+export interface EffortRow {
+  project_id: string | null;
+  project_name: string | null;
+  planned_minutes: number;
+  actual_seconds: number;
+  completed_tasks: number;
+}
+
+export interface EffortReport {
+  start_date: string;
+  end_date: string;
+  rows: EffortRow[];
 }
 
 export interface Event extends RecordDates {
@@ -90,6 +147,7 @@ export interface TimerSession {
   segment_started_at: string | null;
   ended_at: string | null;
   active_slot: 1 | null;
+  project_id: string | null;
 }
 
 export type ActiveTimer = TimerSession & {remaining_seconds:number};
@@ -97,6 +155,8 @@ export type DisplayEvent = Pick<Event, 'id' | 'title' | 'start_at' | 'end_at' | 
 export type DisplayTask = Pick<Task, 'id' | 'title' | 'status' | 'priority' | 'due_date' | 'category'>;
 
 export interface WorkspaceState {
+  projects: Project[];
+  task_series: TaskSeries[];
   tasks: Task[];
   events: Event[];
   notes: Note[];

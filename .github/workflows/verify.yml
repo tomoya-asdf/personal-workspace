@@ -124,7 +124,7 @@ jobs:
           test -s "$RUNNER_TEMP/test.dump"
           docker compose exec -T db createdb -U workspace restored_fixture
           docker compose exec -T db pg_restore -U workspace -d restored_fixture --exit-on-error < "$RUNNER_TEMP/test.dump"
-          test "$(docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -Atc 'SELECT max(version) FROM schema_migrations')" = 2
+          test "$(docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -Atc 'SELECT max(version) FROM schema_migrations')" = 3
       - if: failure()
         run: docker compose logs --tail=50
       - if: always()

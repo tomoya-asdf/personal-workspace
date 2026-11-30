@@ -4,11 +4,14 @@ import { openDb } from './database/connection.ts';
 import { migrate } from './database/migrate.ts';
 import { fail, HttpError, json } from './server/http.ts';
 import { devices, kiosk } from './server/devices.ts';
+import { effort } from './server/effort.ts';
 import { notes } from './server/notes.ts';
+import { projects } from './server/projects.ts';
 import { records } from './server/records.ts';
 import { auth, isAdmin, logout } from './server/security.ts';
 import { stateRoutes } from './server/state.ts';
 import { staticPage } from './server/static.ts';
+import { startTaskSeries, taskSeries } from './server/task-series.ts';
 import { timer } from './server/timer.ts';
 import { version } from './version.ts';
 
@@ -20,7 +23,8 @@ if(password.trim().length<8||password==='change-me-local') {
 const db=await openDb();
 await migrate(db);
 const stopBackups=startBackups(db);
-const authenticatedRoutes=[stateRoutes,notes,records,timer,devices];
+const stopTaskSeries=startTaskSeries(db);
+const authenticatedRoutes=[stateRoutes,notes,records,timer,devices,projects,taskSeries,effort];
 
 const server=createServer(async(req,res)=>{
   res.setHeader('X-Content-Type-Options','nosniff');
@@ -60,6 +64,6 @@ let stopping=false;
 for(const signal of ['SIGTERM','SIGINT'] as const)process.on(signal,()=>{
   if(stopping)return;
   stopping=true;
-  const backupsStopped=stopBackups();
-  server.close(()=>{void backupsStopped.then(()=>db.close()).finally(()=>process.exit(0));});
+  const servicesStopped=Promise.all([stopBackups(),stopTaskSeries()]);
+  server.close(()=>{void servicesStopped.then(()=>db.close()).finally(()=>process.exit(0));});
 });

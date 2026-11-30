@@ -12,7 +12,7 @@ export interface Queries {
 export interface Db extends Queries {
   driver: Driver;
   close():Promise<void>;
-  migrate(work:(db:Queries)=>Promise<void>):Promise<void>;
+  transaction<T>(work:(db:Queries)=>Promise<T>):Promise<T>;
   snapshot(path:string):Promise<void>;
 }
 
@@ -32,13 +32,14 @@ export async function openDb():Promise<Db> {
     });
     return {...queries(pool),driver,close:()=>pool.end(),async snapshot(path){
       await runFile('pg_dump',['--no-password','--format=custom','--file',path],{timeout:30*60*1000,windowsHide:true});
-    },async migrate(work){
+    },async transaction(work){
       const client=await pool.connect();
       try{
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(741798216)');
-        await work(queries(client));
+        const result=await work(queries(client));
         await client.query('COMMIT');
+        return result;
       }catch(error){
         await client.query('ROLLBACK');
         throw error;
@@ -53,11 +54,28 @@ export async function openDb():Promise<Db> {
     all:async <T extends object>(sql:string,p:Value[]=[])=>db.prepare(sql).all(...p) as unknown as T[],
     run:async(sql,p=[])=>Number(db.prepare(sql).run(...p).changes),
   };
-  return {...queries,driver,close:async()=>db.close(),async snapshot(path){
+  let queue=Promise.resolve();
+  function enqueue<T>(work:()=>Promise<T>):Promise<T>{
+    const result=queue.then(work);
+    queue=result.then(()=>{},()=>{});
+    return result;
+  }
+  return {
+    all:(sql,params)=>enqueue(()=>queries.all(sql,params)),
+    run:(sql,params)=>enqueue(()=>queries.run(sql,params)),
+    driver,close:async()=>db.close(),async snapshot(path){
     await backup(db,path);
-  },async migrate(work){
-    db.exec('BEGIN IMMEDIATE');
-    try{await work(queries);db.exec('COMMIT');}
-    catch(error){db.exec('ROLLBACK');throw error;}
+  },transaction(work){
+    return enqueue(async()=>{
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const result=await work(queries);
+        db.exec('COMMIT');
+        return result;
+      }catch(error){
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    });
   }};
 }
