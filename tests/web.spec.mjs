@@ -3,6 +3,43 @@ import { readFileSync } from 'node:fs';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+test('moves a note to the trash, restores it, and permanently deletes it', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', { name: 'ログイン', exact: true }).click();
+  await page.locator('.nav-item').filter({ hasText: 'ノート' }).click();
+  await page.getByRole('button', { name: 'ノート追加' }).click();
+  const dialog = page.getByRole('dialog');
+  const title = 'ゴミ箱の動作確認ノート';
+  await dialog.getByLabel('タイトル').fill(title);
+  await dialog.getByLabel('Markdown本文').fill('復元する本文');
+  await dialog.getByRole('button', { name: '保存' }).click();
+
+  const heading = page.getByRole('heading', { name: title });
+  const listEntry = page.locator('.note-list').getByRole('button', { name: title });
+  const moveToTrash = async () => {
+    await page.locator('.note-content').getByRole('button', { name: '編集', exact: true }).click();
+    page.once('dialog', prompt => prompt.accept());
+    await dialog.getByRole('button', { name: 'ゴミ箱に移動' }).click();
+    await expect(listEntry).toHaveCount(0);
+    await page.getByRole('button', { name: 'ゴミ箱', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'ゴミ箱' })).toBeVisible();
+  };
+
+  await expect(heading).toBeVisible();
+  await moveToTrash();
+  const entry = page.locator('.history-row').filter({ hasText: title });
+  await entry.getByRole('button', { name: '復元' }).click();
+  await expect(entry).toHaveCount(0);
+  await page.getByRole('button', { name: 'ノートに戻る' }).click();
+  await listEntry.click();
+  await expect(page.locator('.note-content').getByText('復元する本文')).toBeVisible();
+  await moveToTrash();
+  page.once('dialog', prompt => prompt.accept());
+  await entry.getByRole('button', { name: '完全に削除' }).click();
+  await expect(page.getByText('ゴミ箱は空です')).toBeVisible();
+});
+
 test('log in, create a note and render Markdown, math, a table, and Mermaid', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Personal Workspace', exact: true })).toBeVisible();

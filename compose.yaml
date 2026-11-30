@@ -12,8 +12,13 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       APP_PASSWORD: ${APP_PASSWORD:?Set APP_PASSWORD in .env}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      BACKUP_DIR: /app/backups
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_RETENTION: ${BACKUP_RETENTION:-7}
       PORT: 8080
       HOST: 0.0.0.0
+    volumes:
+      - workspace_backups:/app/backups
     depends_on:
       db:
         condition: service_healthy
@@ -39,3 +44,4 @@ services:
     restart: unless-stopped
 volumes:
   workspace_db:
+  workspace_backups:

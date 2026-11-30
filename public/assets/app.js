@@ -1,5 +1,10 @@
 import { occurrences } from './recurrence.js';
 import { loadVendor, vendor } from './enhancements.js';
+import { api, ApiError, errorMessage, upload } from './api.js';
+import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
+import { download, exportIcs } from './export.js';
+import { markdown } from './notes/markdown.js';
+import { folderPath, inFolder, renderNotes, renderTrash } from './notes/view.js';
 const app = document.querySelector('#app'), dialog = document.querySelector('#editor'), toast = document.querySelector('#toast');
 const kioskMode = location.pathname === '/kiosk';
 const linkedNote = kioskMode ? '' : new URLSearchParams(location.search).get('note') || '';
@@ -13,13 +18,6 @@ let dragging = false;
 let boardMode = false;
 let calendarTrayOpen = true;
 let state = { tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' }, view = linkedNote ? 'notes' : 'home', selectedDate = new Date(), filter = 'all', search = '', devices = [], noteId = '', timerOffset = 0, authenticated = false, busy = false, lastSync = 0, toastTimer = 0, requestSeq = 0;
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const day = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-const fromDay = (s) => new Date(s + 'T00:00:00');
-const today = () => day(new Date());
-const localTime = (s) => new Date(s).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
-const localInput = (d) => day(d) + 'T' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-const dateLabel = (s) => s ? new Date(s).toLocaleDateString('ja-JP') : '—';
 const statusNames = { todo: '未着手', doing: '進行中', done: '完了' };
 const priorityNames = { low: '低', normal: '普通', high: '高' };
 const names = { home: 'ホーム', calendar: 'カレンダー', tasks: 'タスク', notes: 'ノート', focus: '集中タイマー', kiosk: 'Kiosk端末', settings: '設定' };
@@ -28,14 +26,14 @@ const colorClass = (v) => ['blue', 'green', 'purple', 'orange', 'red'].includes(
 const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const duration = (s) => `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
 function flash(message, error = false) { toast.textContent = message; toast.className = error ? 'error show' : 'show'; clearTimeout(toastTimer); toastTimer = window.setTimeout(() => toast.className = '', 4000); }
-async function api(path, method = 'GET', data) { const r = await fetch('/api' + path, { method, headers: { 'Content-Type': 'application/json', 'X-Workspace': '1' }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) }); const result = await r.json(); if (!r.ok) {
-    const e = new Error(result.error || '通信エラー');
-    e.status = r.status;
-    throw e;
-} return result; }
+let kioskState = null;
+let trashedNotes = null;
+let trashRequest = 0;
 let version = '';
 function logoutView() {
     authenticated = false;
+    kioskState = null;
+    closeTrash();
     state = { tasks: [], events: [], notes: [], timer: null, history: [], server_now: '' };
     app.innerHTML = `<main class="login"><div class="login-card">
     <header class="login-header"><img class="login-mark" src="/icon.svg" alt="" width="48" height="48"><div>
@@ -51,7 +49,17 @@ function logoutView() {
 async function refresh(render = true) {
     const seq = ++requestSeq;
     try {
-        const next = await api(kioskMode ? '/kiosk/state' : '/state');
+        if (kioskMode) {
+            const next = await api('/kiosk/state');
+            if (seq !== requestSeq)
+                return;
+            kioskState = next;
+            authenticated = true;
+            lastSync = Date.now();
+            renderApp();
+            return;
+        }
+        const next = await api('/state');
         if (seq !== requestSeq)
             return;
         const changed = !render && (!authenticated || day(new Date(state.server_now)) !== day(new Date(next.server_now))
@@ -68,13 +76,13 @@ async function refresh(render = true) {
     catch (e) {
         if (seq !== requestSeq)
             return;
-        if (e.status === 401) {
+        if (e instanceof ApiError && e.status === 401) {
             if (dialog.open)
                 dialog.close();
             logoutView();
         }
         else {
-            flash(e.message, true);
+            flash(errorMessage(e), true);
             if (!authenticated)
                 logoutView();
             if (kioskMode)
@@ -82,14 +90,24 @@ async function refresh(render = true) {
         }
     }
 }
+function closeTrash() {
+    trashRequest++;
+    trashedNotes = null;
+}
+async function loadTrash() {
+    const request = ++trashRequest;
+    const notes = await api('/notes/trash');
+    if (request !== trashRequest || !authenticated || view !== 'notes')
+        return;
+    trashedNotes = notes;
+    renderApp();
+}
 function renderApp() { if (!authenticated)
     return; if (kioskMode) {
     renderKiosk();
     void vendor?.enhance(app);
     return;
-} const pages = { home: home, calendar: calendar, tasks: tasks, notes: notes, focus: focus, kiosk: devicePage, settings: settings }; app.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k => `<button class="nav-item ${view === k ? 'selected' : ''}" ${view === k ? 'aria-current="page"' : ''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`; updateClock(); void vendor?.enhance(app); }
-const empty = (s) => `<div class="empty">${s}</div>`;
-const button = (title, act, id = '', cls = 'secondary') => `<button type="button" class="${cls}" data-act="${act}" data-id="${esc(id)}">${title}</button>`;
+} const pages = { home: home, calendar: calendar, tasks: tasks, notes: () => trashedNotes ? renderTrash(trashedNotes) : renderNotes({ notes: state.notes, tasks: state.tasks, search, noteId, noteFolder, missingNote, expandedFolders }), focus: focus, kiosk: devicePage, settings: settings }; app.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k => `<button class="nav-item ${view === k ? 'selected' : ''}" ${view === k ? 'aria-current="page"' : ''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`; updateClock(); void vendor?.enhance(app); }
 function categoryOptions(records) {
     return [...new Set(records.map(r => String(r.category ?? '')).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ja'));
 }
@@ -110,7 +128,7 @@ function categoryHistory(page) {
     if (selected === null)
         return state.history;
     const tasks = new Map(state.tasks.map(t => [t.id, t.category ?? '']));
-    return state.history.filter(h => (tasks.get(h.task_id) ?? '') === selected.value);
+    return state.history.filter(h => (tasks.get(h.task_id ?? '') ?? '') === selected.value);
 }
 function dayEvents(d, events = state.events) {
     const start = fromDay(d), end = new Date(start);
@@ -120,7 +138,7 @@ function dayEvents(d, events = state.events) {
 function eventOn(e, d) { if (e.all_day)
     return e.start_at <= d && d < e.end_at; const start = fromDay(d); const end = new Date(start); end.setDate(end.getDate() + 1); return Date.parse(e.start_at) < end.getTime() && Date.parse(e.end_at) > start.getTime(); }
 function eventRow(e, edit = true) { return `<div class="event-row ${colorClass(e.color)}"><div class="event-time">${e.all_day ? '終日' : esc(localTime(e.start_at))}</div><div class="grow"><strong>${esc(e.title)}</strong><small>${e.all_day ? '' : esc(localTime(e.start_at)) + ' – ' + esc(localTime(e.end_at)) + ' ・ '}${esc(e.category || '未分類')}</small></div>${edit ? button('編集', 'edit-event', e.id, 'ghost') : ''}</div>`; }
-function taskRow(t, edit = true) { return `<div class="task-row" ${edit ? `draggable="true" data-task="${esc(t.id)}"` : ""}><button class="check ${t.status === 'done' ? 'checked' : ''}" data-act="${edit ? 'toggle-task' : ''}" data-id="${esc(t.id)}" ${edit ? '' : 'disabled'} aria-label="完了切替">${t.status === 'done' ? '✓' : ''}</button><div class="grow"><strong class="${t.status === 'done' ? 'strike' : ''}">${esc(t.title)}</strong><small>${esc(t.category || '未分類')}${t.due_date ? ' ・ ' + esc(t.due_date) : ''} ${t.kiosk ? ' ・ Kiosk' : ''}${edit && t.estimate_minutes ? ' ・ 見積 ' + t.estimate_minutes + '分' : ''}${edit && state.history.some(h => h.task_id === t.id && h.kind === 'focus') ? ' ・ 実績 ' + duration(state.history.filter(h => h.task_id === t.id && h.kind === 'focus').reduce((sum, h) => sum + h.elapsed_seconds, 0)) : ''}</small></div><span class="pill ${t.priority === 'high' ? 'urgent' : ''}">${priorityNames[t.priority] || ''}</span>${edit ? button('集中', 'start-task', t.id, 'ghost') + button('編集', 'edit-task', t.id, 'ghost') : ''}</div>`; }
+function taskRow(t, edit = true) { return `<div class="task-row" ${edit ? `draggable="true" data-task="${esc(t.id)}"` : ""}><button class="check ${t.status === 'done' ? 'checked' : ''}" data-act="${edit ? 'toggle-task' : ''}" data-id="${esc(t.id)}" ${edit ? '' : 'disabled'} aria-label="完了切替">${t.status === 'done' ? '✓' : ''}</button><div class="grow"><strong class="${t.status === 'done' ? 'strike' : ''}">${esc(t.title)}</strong><small>${esc(t.category || '未分類')}${t.due_date ? ' ・ ' + esc(t.due_date) : ''} ${'kiosk' in t && t.kiosk ? ' ・ Kiosk' : ''}${edit && 'estimate_minutes' in t && t.estimate_minutes ? ' ・ 見積 ' + t.estimate_minutes + '分' : ''}${edit && state.history.some(h => h.task_id === t.id && h.kind === 'focus') ? ' ・ 実績 ' + duration(state.history.filter(h => h.task_id === t.id && h.kind === 'focus').reduce((sum, h) => sum + h.elapsed_seconds, 0)) : ''}</small></div><span class="pill ${t.priority === 'high' ? 'urgent' : ''}">${priorityNames[t.priority] || ''}</span>${edit ? button('集中', 'start-task', t.id, 'ghost') + button('編集', 'edit-task', t.id, 'ghost') : ''}</div>`; }
 function home() { const open = categoryRows(state.tasks, 'home').filter(t => t.status !== 'done'), due = open.filter(t => t.due_date && t.due_date <= today()), events = dayEvents(today(), categoryRows(state.events, 'home')), seconds = categoryHistory('home').filter(h => h.kind === 'focus' && h.ended_at && day(new Date(h.ended_at)) === today()).reduce((s, h) => s + h.elapsed_seconds, 0); return `<div class="view-tools">${categoryFilter('home', [...state.tasks, ...state.events])}<div class="row">${button('＋ 予定追加', 'new-event')}${button('＋ タスク追加', 'new-task', '', 'primary')}</div></div><div class="stats"><div class="stat"><span>未完了タスク</span><strong>${open.length}<small> 件</small></strong></div><div class="stat"><span>今日までの期限</span><strong>${due.length}<small> 件</small></strong></div><div class="stat"><span>今日の予定</span><strong>${events.length}<small> 件</small></strong></div><div class="stat"><span>今日の集中実績</span><strong>${duration(seconds)}</strong></div></div><div class="dashboard"><section class="panel"><div class="panel-head"><h2>今日の予定</h2>${button('＋ 予定', 'new-event')}</div>${events.map(e => eventRow(e)).join('') || empty('予定はありません')}</section><section class="panel"><div class="panel-head"><h2>次のタスク</h2>${button('すべて', 'nav', 'tasks')}</div>${open.slice().sort((a, b) => (a.due_date || '9999').localeCompare(b.due_date || '9999')).slice(0, 6).map(t => taskRow(t)).join('') || empty('タスクを追加しましょう')}</section><section class="panel">${timerCard()}</section><section class="panel"><div class="panel-head"><h2>最近のノート</h2>${button('＋ ノート', 'new-note')}</div>${state.notes.slice(0, 5).map(n => `<button class="note-row" data-act="edit-note" data-id="${esc(n.id)}"><strong>${n.pinned ? '★ ' : ''}${esc(n.title)}</strong><small>${esc(n.folder || '未分類')} ・ ${dateLabel(n.updated_at)}</small></button>`).join('') || empty('ノートはありません')}</section></div>`; }
 function calendar() { const events = categoryRows(state.events, 'calendar'), tasks = categoryRows(state.tasks, 'calendar'); const y = selectedDate.getFullYear(), m = selectedDate.getMonth(), first = new Date(y, m, 1), start = new Date(y, m, 1 - first.getDay()); let cells = ''; for (let i = 0; i < 42; i++) {
     const d = new Date(start);
@@ -129,62 +147,6 @@ function calendar() { const events = categoryRows(state.events, 'calendar'), tas
     cells += `<div data-drop-date="${ds}" class="cal-cell ${d.getMonth() !== m ? 'outside' : ''} ${ds === today() ? 'is-today' : ''}"><button class="day-number" data-act="new-event" data-id="${ds}" aria-label="${ds} に予定追加">${d.getDate()}</button>${es.slice(0, 3).map(e => `<button class="cal-event ${colorClass(e.color)}" data-act="edit-event" data-id="${esc(e.id)}">${e.all_day ? '' : esc(localTime(e.start_at)) + ' '}${e.repeat_rule && e.repeat_rule !== 'none' ? '↻ ' : ''}${esc(e.title)}</button>`).join('')}${es.length > 3 ? `<small>ほか ${es.length - 3} 件</small>` : ''}</div>`;
 } const monthStart = day(first), monthEnd = day(new Date(y, m + 1, 1)); const monthEvents = occurrences(events, first, new Date(y, m + 1, 1)); return `<section class="panel calendar-panel"><div class="panel-head"><div class="row">${button('‹', 'month-prev')}<h2>${y}年 ${m + 1}月</h2>${button('›', 'month-next')}${button('今日', 'month-today')}</div>${button('＋ 予定追加', 'new-event', '', 'primary')}</div><div class="view-tools">${categoryFilter('calendar', [...state.events, ...state.tasks])}</div><details class="calendar-tray" ${calendarTrayOpen ? 'open' : ''}><summary>タスクを予定に追加</summary><div class="drag-tray">${tasks.filter(t => t.status !== 'done').map(t => `<button draggable="true" data-task="${esc(t.id)}" data-act="schedule-task" data-id="${esc(t.id)}" class="drag-task">⠿ ${esc(t.title)}</button>`).join('') || '<small>該当する未完了タスクはありません</small>'}</div><small>クリックするか、カレンダーの日付にドラッグしてください。</small></details><div class="calendar-grid">${['日', '月', '火', '水', '木', '金', '土'].map(d => `<div class="weekday">${d}</div>`).join('')}${cells}</div></section><section class="panel"><div class="panel-head"><h2>月内の予定一覧</h2></div>${monthEvents.filter(e => { const s = e.all_day ? e.start_at : day(new Date(e.start_at)); const end = e.all_day ? e.end_at : day(new Date(e.end_at)); return s < monthEnd && end >= monthStart; }).map(e => `<div class="event-list-date"><small>${esc(e.all_day ? e.start_at : day(new Date(e.start_at)))}</small>${eventRow(e)}</div>`).join('') || empty('予定はありません')}</section>`; }
 function tasks() { const list = categoryRows(state.tasks, 'tasks').filter(t => (filter === 'all' || t.status === filter) && `${t.title} ${t.description} ${t.category}`.toLowerCase().includes(search.toLowerCase())); return `<section class="panel"><div class="panel-head"><div class="tabs">${[['all', 'すべて'], ['todo', '未着手'], ['doing', '進行中'], ['done', '完了']].map(([k, v]) => button(v, 'filter', k, filter === k ? 'active' : 'ghost')).join('')}</div>${button(boardMode ? '一覧' : 'カンバン', 'board-mode')}${button('＋ タスク追加', 'new-task', '', 'primary')}</div><div class="view-tools">${categoryFilter('tasks', state.tasks)}<label>検索<input class="search" id="search" value="${esc(search)}" placeholder="タスク名・説明"></label></div><div id="task-list">${boardMode ? `<div class="kanban">${Object.entries(statusNames).map(([status, label]) => `<section class="kanban-col" data-drop-status="${status}"><h3>${label} <span class="pill">${list.filter(t => t.status === status).length}</span></h3>${list.filter(t => t.status === status).map(t => `<article class="kanban-card" draggable="true" data-task="${esc(t.id)}"><strong>${esc(t.title)}</strong><small>${esc(t.category || '未分類')} ・ ${esc(t.due_date || '期限なし')} ・ ${priorityNames[t.priority]}</small><div class="row">${button('編集', 'edit-task', t.id, 'ghost')}${button('集中', 'start-task', t.id, 'ghost')}</div><select data-board-task="${esc(t.id)}" aria-label="状態を変更">${Object.entries(statusNames).map(([v, n]) => `<option value="${v}" ${status === v ? 'selected' : ''}>${n}</option>`).join('')}</select></article>`).join('') || empty('タスクなし')}</section>`).join('')}</div>` : list.map(t => taskRow(t)).join('') || empty('該当するタスクはありません')}</div></section>`; }
-function inlineMd(s) { return esc(s).replace(/(!?)\[([^\]]*)\]\((\/api\/attachments\/[a-f0-9-]+(?:\?download=1)?)\)/g, (_m, img, label, url) => img ? `<img src="${url}" alt="${label}">` : `<a href="${url}">${label}</a>`).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*]+)\*/g, '<em>$1</em>'); }
-function markdown(md) { if (vendor)
-    return vendor.renderMarkdown(md); let out = '', code = false, buffer = [], list = false; const close = () => { if (list) {
-    out += '</ul>';
-    list = false;
-} }; const lines = md.split(/\r?\n/); for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (/^```/.test(line)) {
-        if (code) {
-            out += '<pre><code>' + esc(buffer.join('\n')) + '</code></pre>';
-            buffer = [];
-        }
-        else
-            close();
-        code = !code;
-        continue;
-    }
-    if (code) {
-        buffer.push(line);
-        continue;
-    }
-    if (line.includes('|') && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1] || '') && (lines[i + 1] || '').includes('|')) {
-        close();
-        const cells = (v) => v.trim().replace(/^\||\|$/g, '').split('|').map(x => inlineMd(x.trim()));
-        out += '<table><thead><tr>' + cells(line).map(x => '<th>' + x + '</th>').join('') + '</tr></thead><tbody>';
-        i++;
-        while (i + 1 < lines.length && lines[i + 1].includes('|') && lines[i + 1].trim()) {
-            i++;
-            out += '<tr>' + cells(lines[i]).map(x => '<td>' + x + '</td>').join('') + '</tr>';
-        }
-        out += '</tbody></table>';
-        continue;
-    }
-    const h = line.match(/^(#{1,6})\s+(.+)/), li = line.match(/^\s*[-*]\s+(.*)/);
-    if (li) {
-        if (!list) {
-            out += '<ul>';
-            list = true;
-        }
-        const item = li[1].match(/^\[([ xX])\]\s+(.*)/);
-        out += '<li>' + (item ? (item[1] === ' ' ? '☐ ' : '☑ ') + inlineMd(item[2]) : inlineMd(li[1])) + '</li>';
-        continue;
-    }
-    close();
-    if (h) {
-        const level = Math.min(6, h[1].length);
-        out += `<h${level}>${inlineMd(h[2])}</h${level}>`;
-    }
-    else if (/^>\s?/.test(line))
-        out += '<blockquote>' + inlineMd(line.replace(/^>\s?/, '')) + '</blockquote>';
-    else if (line.trim())
-        out += '<p>' + inlineMd(line) + '</p>';
-} close(); if (code)
-    out += '<pre><code>' + esc(buffer.join('\n')) + '</code></pre>'; return out || '<p class="muted">本文なし</p>'; }
-function folderPath(folder) { return folder.split('/').filter(Boolean).join('/'); }
-function inFolder(path, folder) { return path === folder || !!folder && path.startsWith(folder + '/'); }
 function expandFolder(path) {
     while (path) {
         expandedFolders.add(path);
@@ -205,56 +167,6 @@ function openLinkedNote() {
         missingNote = true;
         flash('ノートが見つかりません', true);
     }
-}
-function noteTree() {
-    const root = { name: '', path: '', count: 0, children: new Map() };
-    let unfiled = 0;
-    for (const note of state.notes) {
-        const path = folderPath(note.folder || '');
-        if (!path) {
-            unfiled++;
-            continue;
-        }
-        let parent = root;
-        for (const name of path.split('/')) {
-            let node = parent.children.get(name);
-            if (!node) {
-                node = { name, path: parent.path ? parent.path + '/' + name : name, count: 0, children: new Map() };
-                parent.children.set(name, node);
-            }
-            node.count++;
-            parent = node;
-        }
-    }
-    const entry = (label, count, path) => `<button type="button" class="folder-link" data-act="${path === null ? 'folder-all' : 'folder-select'}" data-id="${esc(path)}" aria-pressed="${noteFolder === path}"><span>${esc(label)}</span><small>${count}</small></button>`;
-    const branch = (node) => {
-        const folders = [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name, 'ja'));
-        return `<ul>${folders.map(folder => {
-            const open = expandedFolders.has(folder.path);
-            const toggle = folder.children.size ? `<button type="button" class="folder-toggle" data-act="folder-toggle" data-id="${esc(folder.path)}" aria-label="${esc(folder.name)} のサブフォルダ" aria-expanded="${open}">${open ? '▾' : '▸'}</button>` : '';
-            return `<li class="folder-node"><div class="folder-line">${toggle}${entry(folder.name, folder.count, folder.path)}</div>${open && folder.children.size ? branch(folder) : ''}</li>`;
-        }).join('')}</ul>`;
-    };
-    return `<nav class="folder-tree" aria-label="フォルダ">${entry('すべてのノート', state.notes.length, null)}${entry('未分類', unfiled, '')}${root.children.size ? branch(root) : ''}</nav>`;
-}
-function notes() {
-    const query = search.toLowerCase();
-    const list = state.notes.filter(n => {
-        const path = folderPath(n.folder || '');
-        return (noteFolder === null || inFolder(path, noteFolder))
-            && `${n.title} ${n.content} ${n.folder} ${n.tags}`.toLowerCase().includes(query);
-    });
-    const n = missingNote ? undefined : list.find(item => item.id === noteId) || list[0];
-    return `<div class="notes-layout">
-    <section class="panel note-list">
-      <div class="panel-head"><h2>フォルダ</h2>${button('＋ ノート追加', 'new-note', '', 'primary')}</div>
-      ${noteTree()}
-      <label>検索<input id="search" class="search" value="${esc(search)}" placeholder="この一覧から検索"></label>
-      <div id="note-list">${list.map(item => `<button class="note-row ${n?.id === item.id ? 'chosen' : ''}" data-act="select-note" data-id="${esc(item.id)}" aria-pressed="${n?.id === item.id}"><strong>${item.pinned ? '★ ' : ''}${esc(item.title)}</strong><small>${esc(item.folder || '未分類')}${item.tags ? ' ・ ' + esc(item.tags) : ''}</small></button>`).join('') || empty('該当するノートはありません')}</div>
-    </section>
-    <section class="panel note-content">${n ? `<div class="panel-head"><div><p class="eyebrow">${esc(n.folder || '未分類')}</p><h2>${esc(n.title)}</h2></div><div class="row">${button('履歴', 'open-note-history', n.id)}${button('MD出力', 'export-note', n.id)}${button('編集', 'edit-note', n.id, 'primary')}</div></div>
-      <div class="markdown">${markdown(n.content)}</div><p class="muted small">更新 ${dateLabel(n.updated_at)}${n.kiosk ? ' ・ Kiosk表示' : ''}${n.task_id ? ' ・ 関連タスク ' + esc(state.tasks.find(t => t.id === n.task_id)?.title || '') : ''}</p>` : empty('表示するノートを選択してください')}</section>
-  </div>`;
 }
 function timerCard() { const t = state.timer; return `<div class="panel-head"><h2>集中タイマー</h2>${t ? `<span class="pill">${t.status === 'paused' ? '一時停止' : '実行中'}</span>` : '<span class="pill">待機中</span>'}</div><div class="timer"><div class="timer-ring"><span class="timer-value" id="timer-value">${t ? fmt(t.remaining_seconds) : '25:00'}</span><small>${t?.kind === 'break' ? '休憩' : 'FOCUS TIME'}</small></div><strong>${esc(t?.task_title || (t?.kind === 'break' ? '休憩' : 'タスクを選択'))}</strong><div class="row centered">${t ? button(t.status === 'paused' ? '再開' : '一時停止', 'timer-action', t.status === 'paused' ? 'resume' : 'pause', 'primary') + button('停止', 'timer-action', 'stop') : button('▶ 25分集中', 'start-free', '', 'primary') + button('5分休憩', 'start-break')}</div></div>`; }
 function focus() {
@@ -286,12 +198,13 @@ function kioskMonth(events) { const d = new Date(), first = new Date(d.getFullYe
     const x = new Date(d.getFullYear(), d.getMonth(), i), has = dayEvents(day(x), events).length > 0;
     cells += `<span class="mini-day ${i === d.getDate() ? 'mini-today' : ''} ${has ? 'mini-has-event' : ''}">${i}</span>`;
 } return `<section class="panel kiosk-month"><div class="panel-head"><h2>${d.getMonth() + 1}月のカレンダー</h2></div><div class="mini-calendar">${cells}</div><p class="small muted">下線：公開済みの予定あり</p></section>`; }
-function renderKiosk() { const events = categoryRows(state.events, 'kiosk'), tasks = categoryRows(state.tasks, 'kiosk'), es = dayEvents(today(), events); app.innerHTML = `<main class="kiosk-screen"><header class="kiosk-head"><div><p class="eyebrow">PERSONAL WORKSPACE / ${esc(state.device?.name || 'KIOSK')}</p><h1 id="clock">${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}</h1><p id="clock-date">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</p></div><div><span id="sync-status" class="pill">同期済み</span> ${button('全画面', 'fullscreen', '', 'ghost')} ${button('解除画面', 'kiosk-logout', '', 'ghost')}</div></header><div class="view-tools">${categoryFilter('kiosk', [...state.events, ...state.tasks])}</div><div class="dashboard kiosk-grid">${kioskMonth(events)}<section class="panel"><div class="panel-head"><h2>今日の予定</h2><span class="pill">${es.length} 件</span></div>${es.map(e => eventRow(e, false)).join('') || empty('表示対象の予定はありません')}</section><section class="panel"><div class="panel-head"><h2>タスク</h2><span class="pill">${tasks.length} 件</span></div>${tasks.slice(0, 12).map(t => taskRow(t, false)).join('') || empty('表示対象のタスクはありません')}</section><section class="panel kiosk-notes"><div class="panel-head"><h2>備忘録</h2></div><div class="kiosk-note-grid">${state.notes.map(n => `<article><h3>${esc(n.title)}</h3><div class="markdown">${markdown(n.content)}</div>${!vendor ? '<p class="muted small">簡易プレビュー：リッチ編集・Mermaid・数式を使用するには npm run build が必要です。</p>' : ''}</article>`).join('') || empty('表示対象のノートはありません')}</div></section></div><footer>閲覧専用 ・ 15秒ごとに更新 ・ 最終同期 ${new Date(lastSync).toLocaleTimeString('ja-JP')}</footer></main>`; }
+function renderKiosk() { if (!kioskState)
+    return; const events = categoryRows(kioskState.events, 'kiosk'), tasks = categoryRows(kioskState.tasks, 'kiosk'), es = dayEvents(today(), events); app.innerHTML = `<main class="kiosk-screen"><header class="kiosk-head"><div><p class="eyebrow">PERSONAL WORKSPACE / ${esc(kioskState.device.name || 'KIOSK')}</p><h1 id="clock">${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}</h1><p id="clock-date">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</p></div><div><span id="sync-status" class="pill">同期済み</span> ${button('全画面', 'fullscreen', '', 'ghost')} ${button('解除画面', 'kiosk-logout', '', 'ghost')}</div></header><div class="view-tools">${categoryFilter('kiosk', [...state.events, ...state.tasks])}</div><div class="dashboard kiosk-grid">${kioskMonth(events)}<section class="panel"><div class="panel-head"><h2>今日の予定</h2><span class="pill">${es.length} 件</span></div>${es.map(e => eventRow(e, false)).join('') || empty('表示対象の予定はありません')}</section><section class="panel"><div class="panel-head"><h2>タスク</h2><span class="pill">${tasks.length} 件</span></div>${tasks.slice(0, 12).map(t => taskRow(t, false)).join('') || empty('表示対象のタスクはありません')}</section><section class="panel kiosk-notes"><div class="panel-head"><h2>備忘録</h2></div><div class="kiosk-note-grid">${kioskState.notes.map(n => `<article><h3>${esc(n.title)}</h3><div class="markdown">${markdown(n.content)}</div>${!vendor ? '<p class="muted small">簡易プレビュー：リッチ編集・Mermaid・数式を使用するには npm run build が必要です。</p>' : ''}</article>`).join('') || empty('表示対象のノートはありません')}</div></section></div><footer>閲覧専用 ・ 15秒ごとに更新 ・ 最終同期 ${new Date(lastSync).toLocaleTimeString('ja-JP')}</footer></main>`; }
 function updateClock() { const c = document.querySelector('#clock'); if (c)
     c.textContent = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }); const cd = document.querySelector('#clock-date'); if (cd)
     cd.textContent = new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }); const sync = document.querySelector('#sync-status'); if (sync)
     sync.textContent = Date.now() - lastSync > 35000 ? '通信停止 / 古いデータ' : '同期済み'; const t = state.timer, el = document.querySelector('#timer-value'); if (t && el) {
-    const rem = Math.max(0, t.duration_seconds - t.elapsed_seconds - (t.status === 'running' ? Math.max(0, Math.floor((Date.now() + timerOffset - Date.parse(t.segment_started_at)) / 1000)) : 0));
+    const rem = Math.max(0, t.duration_seconds - t.elapsed_seconds - (t.status === 'running' && t.segment_started_at ? Math.max(0, Math.floor((Date.now() + timerOffset - Date.parse(t.segment_started_at)) / 1000)) : 0));
     el.textContent = fmt(rem);
     if (rem === 0 && t.status === 'running' && !busy) {
         busy = true;
@@ -312,22 +225,27 @@ function taskSelect(id) { return select('関連タスク', 'task_id', [['', 'な
 function editor(table, id = '', date = '', task = '') {
     rich?.destroy();
     rich = undefined;
-    const item = (state[table] || []).find(r => r.id === id) || {};
+    const record = state[table].find(r => r.id === id);
     const linked = state.tasks.find(t => t.id === task);
-    let html = field('タイトル', 'title', item.title || linked?.title, 'text', 'required maxlength="200"');
-    if (table === 'tasks')
-        html += `<div class="form-grid">${select('状態', 'status', Object.entries(statusNames), item.status || 'todo')}${select('優先度', 'priority', Object.entries(priorityNames), item.priority || 'normal')}${field('期限', 'due_date', item.due_date, 'date')}${field('見積時間（分）', 'estimate_minutes', item.estimate_minutes || 0, 'number', 'min="0" max="100000"')}${categoryField(item.category ?? categoryFilters[view]?.value ?? '')}</div>${area('説明', 'description', item.description)}`;
+    let html = field('タイトル', 'title', record?.title || linked?.title, 'text', 'required maxlength="200"');
+    if (table === 'tasks') {
+        const item = state.tasks.find(r => r.id === id);
+        html += `<div class="form-grid">${select('状態', 'status', Object.entries(statusNames), item?.status || 'todo')}${select('優先度', 'priority', Object.entries(priorityNames), item?.priority || 'normal')}${field('期限', 'due_date', item?.due_date, 'date')}${field('見積時間（分）', 'estimate_minutes', item?.estimate_minutes || 0, 'number', 'min="0" max="100000"')}${categoryField(item?.category ?? categoryFilters[view]?.value ?? '')}</div>${area('説明', 'description', item?.description)}`;
+    }
     if (table === 'events') {
+        const item = state.events.find(r => r.id === id);
         const a = date ? new Date(date + 'T09:00:00') : new Date();
         a.setSeconds(0, 0);
         const b = new Date(a.getTime() + (linked?.estimate_minutes || 60) * 60000);
-        const all = !!item.all_day;
-        html += `${check('終日予定', 'all_day', all)}<div class="form-grid">${field('開始', 'start_at', item.start_at ? (all ? item.start_at : localInput(new Date(item.start_at))) : localInput(a), all ? 'date' : 'datetime-local', 'required')}${field('終了（終日ではこの日を含まない）', 'end_at', item.end_at ? (all ? item.end_at : localInput(new Date(item.end_at))) : localInput(b), all ? 'date' : 'datetime-local', 'required')}${select('色', 'color', [['blue', '青'], ['green', '緑'], ['purple', '紫'], ['orange', '橙'], ['red', '赤']], item.color || 'blue')}${taskSelect(item.task_id || task)}${categoryField(item.category ?? linked?.category ?? categoryFilters[view]?.value ?? '')}${select('繰り返し（日本時間）', 'repeat_rule', [['none', 'なし'], ['daily', '毎日'], ['weekly', '毎週'], ['monthly', '毎月（同じ日）'], ['yearly', '毎年']], item.repeat_rule || 'none')}${field('繰り返し終了日（任意・含む）', 'repeat_until', item.repeat_until, 'date')}</div>${item.repeat_rule && item.repeat_rule !== 'none' ? '<p class="muted">編集・削除は予定シリーズ全体に適用します。</p>' : ''}${area('説明', 'description', item.description)}`;
+        const all = !!item?.all_day;
+        html += `${check('終日予定', 'all_day', all)}<div class="form-grid">${field('開始', 'start_at', item?.start_at ? (all ? item?.start_at : localInput(new Date(item.start_at))) : localInput(a), all ? 'date' : 'datetime-local', 'required')}${field('終了（終日ではこの日を含まない）', 'end_at', item?.end_at ? (all ? item?.end_at : localInput(new Date(item.end_at))) : localInput(b), all ? 'date' : 'datetime-local', 'required')}${select('色', 'color', [['blue', '青'], ['green', '緑'], ['purple', '紫'], ['orange', '橙'], ['red', '赤']], item?.color || 'blue')}${taskSelect(item?.task_id || task)}${categoryField(item?.category ?? linked?.category ?? categoryFilters[view]?.value ?? '')}${select('繰り返し（日本時間）', 'repeat_rule', [['none', 'なし'], ['daily', '毎日'], ['weekly', '毎週'], ['monthly', '毎月（同じ日）'], ['yearly', '毎年']], item?.repeat_rule || 'none')}${field('繰り返し終了日（任意・含む）', 'repeat_until', item?.repeat_until, 'date')}</div>${item?.repeat_rule && item?.repeat_rule !== 'none' ? '<p class="muted">編集・削除は予定シリーズ全体に適用します。</p>' : ''}${area('説明', 'description', item?.description)}`;
     }
-    if (table === 'notes')
-        html += `<div class="form-grid">${field('フォルダ（例：仕事/会議）', 'folder', item.folder ?? noteFolder ?? '', 'text', 'maxlength="100"')}${field('タグ（カンマ区切り）', 'tags', item.tags, 'text', 'maxlength="300"')}${taskSelect(item.task_id)}${check('ピン留め', 'pinned', item.pinned)}</div><div class="row editor-tools">${button('Markdown', 'source-mode')}${button('リッチテキスト', 'rich-mode')}${button('太字', 'md-format', 'bold')}${button('見出し', 'md-format', 'heading')}${button('表', 'md-format', 'table')}${button('Mermaid', 'md-format', 'mermaid')}${button('数式', 'md-format', 'math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文', 'content', item.content, 12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item.content || '')}</div></div></div><input type="hidden" name="version" value="${item.version || 1}">${id ? `<section class="attachment-section"><h3>添付ファイル</h3><input type="file" id="attachment-input" multiple><small>1ファイル最大10 MiB。選択すると即時保存し、本文にリンクを挿入します（本文は保存ボタンで確定）。Kioskではファイルは公開しません。</small><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る', 'note-history', id)}` : '<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;
-    html += check('Kioskに表示する（端末に公開）', 'kiosk', item.kiosk);
-    dialog.innerHTML = `<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id ? '編集' : '新規作成'} / ${table === 'tasks' ? 'タスク' : table === 'events' ? '予定' : 'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id ? `<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">削除</button>` : ''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;
+    if (table === 'notes') {
+        const item = state.notes.find(r => r.id === id);
+        html += `<div class="form-grid">${field('フォルダ（例：仕事/会議）', 'folder', item?.folder ?? noteFolder ?? '', 'text', 'maxlength="100"')}${field('タグ（カンマ区切り）', 'tags', item?.tags, 'text', 'maxlength="300"')}${taskSelect(item?.task_id)}${check('ピン留め', 'pinned', item?.pinned)}</div><div class="row editor-tools">${button('Markdown', 'source-mode')}${button('リッチテキスト', 'rich-mode')}${button('太字', 'md-format', 'bold')}${button('見出し', 'md-format', 'heading')}${button('表', 'md-format', 'table')}${button('Mermaid', 'md-format', 'mermaid')}${button('数式', 'md-format', 'math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文', 'content', item?.content, 12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item?.content || '')}</div></div></div><input type="hidden" name="version" value="${item?.version || 1}">${id ? `<section class="attachment-section"><h3>添付ファイル</h3><input type="file" id="attachment-input" multiple><small>1ファイル最大10 MiB。選択すると即時保存し、本文にリンクを挿入します（本文は保存ボタンで確定）。Kioskではファイルは公開しません。</small><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る', 'note-history', id)}` : '<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;
+    }
+    html += check('Kioskに表示する（端末に公開）', 'kiosk', record?.kiosk);
+    dialog.innerHTML = `<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id ? '編集' : '新規作成'} / ${table === 'tasks' ? 'タスク' : table === 'events' ? '予定' : 'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id ? `<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">${table === 'notes' ? 'ゴミ箱に移動' : '削除'}</button>` : ''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;
     dialog.showModal();
     if (table === 'notes') {
         void vendor?.enhance(dialog);
@@ -335,198 +253,220 @@ function editor(table, id = '', date = '', task = '') {
             void loadAttachments(id);
     }
 }
-function download(filename, content, type) { const u = URL.createObjectURL(new Blob([content], { type })); const a = document.createElement('a'); a.href = u; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
-function icsText(s) { return s.replace(/\\/g, '\\\\').replace(/\r\n|\r|\n/g, '\\n').replace(/;/g, '\\;').replace(/,/g, '\\,'); }
-function exportIcs() { const dt = (v) => v.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z'); const jst = (s) => new Date(Date.parse(s) + 9 * 3600000).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, ''); const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Personal Workspace//JA', 'CALSCALE:GREGORIAN', 'BEGIN:VTIMEZONE', 'TZID:Asia/Tokyo', 'BEGIN:STANDARD', 'DTSTART:19700101T000000', 'TZOFFSETFROM:+0900', 'TZOFFSETTO:+0900', 'TZNAME:JST', 'END:STANDARD', 'END:VTIMEZONE']; for (const e of state.events) {
-    lines.push('BEGIN:VEVENT', `UID:${e.id}@personal-workspace`, `DTSTAMP:${dt(new Date().toISOString())}`, `SUMMARY:${icsText(e.title)}`, ...(e.category ? [`CATEGORIES:${icsText(e.category)}`] : []), `DESCRIPTION:${icsText(e.description || '')}`, e.all_day ? `DTSTART;VALUE=DATE:${e.start_at.replace(/-/g, '')}` : `DTSTART;TZID=Asia/Tokyo:${jst(e.start_at)}`, e.all_day ? `DTEND;VALUE=DATE:${e.end_at.replace(/-/g, '')}` : `DTEND;TZID=Asia/Tokyo:${jst(e.end_at)}`, ...(e.repeat_rule && e.repeat_rule !== 'none' ? [`RRULE:FREQ=${e.repeat_rule.toUpperCase()}${e.repeat_until ? ';UNTIL=' + (e.all_day ? e.repeat_until.replace(/-/g, '') : dt(new Date(e.repeat_until + 'T23:59:59+09:00').toISOString())) : ''}`] : []), 'END:VEVENT');
-} lines.push('END:VCALENDAR'); const fold = (line) => { let out = '', len = 0; for (const c of line) {
-    const n = new TextEncoder().encode(c).length;
-    if (len + n > 75) {
-        out += '\r\n ';
-        len = 1;
-    }
-    out += c;
-    len += n;
-} return out; }; download('calendar.ics', lines.map(fold).join('\r\n') + '\r\n', 'text/calendar;charset=utf-8'); }
 async function mutate(path, method, data) { await api(path, method, data); await refresh(); }
-document.addEventListener('click', async (ev) => { const el = ev.target.closest('[data-act]'); if (!el || !el.dataset.act)
-    return; const a = el.dataset.act, id = el.dataset.id || ''; try {
-    if (a === 'board-mode') {
-        boardMode = !boardMode;
-        filter = 'all';
-        renderApp();
-    }
-    else if (a === 'schedule-task') {
-        editor('events', '', today(), id);
-    }
-    else if (a === 'rich-mode') {
-        if (!vendor)
-            throw Error('リッチエディタには npm ci と npm run build が必要です');
-        if (!rich) {
-            const source = dialog.querySelector('[name=content]');
-            if (/```(?:mermaid|math)|\$/.test(source.value) && !confirm('数式・図などの特殊なMarkdownは変換で書式が変わる可能性があります。続けますか？'))
-                return;
-            const host = dialog.querySelector('#rich-editor');
-            host.hidden = false;
-            rich = vendor.createEditor(host, source.value);
-            dialog.querySelector('#source-editor').hidden = true;
+document.addEventListener('click', async (ev) => {
+    const el = ev.target.closest('[data-act]');
+    if (!el || !el.dataset.act)
+        return;
+    const a = el.dataset.act, id = el.dataset.id || '';
+    try {
+        if (a === 'board-mode') {
+            boardMode = !boardMode;
+            filter = 'all';
+            renderApp();
         }
-    }
-    else if (a === 'source-mode') {
-        syncRich();
-    }
-    else if (a === 'md-format') {
-        syncRich();
-        const el = dialog.querySelector('[name=content]');
-        const picked = el.value.slice(el.selectionStart, el.selectionEnd);
-        const samples = { bold: '**' + (picked || '太字') + '**', heading: '\n## ' + (picked || '見出し') + '\n', table: '\n| 項目 | 内容 |\n| --- | --- |\n| A | B |\n', mermaid: '\n```mermaid\nflowchart TD\n  A[開始] --> B[完了]\n```\n', math: '$' + (picked || 'E=mc^2') + '$' };
-        el.setRangeText(samples[id], el.selectionStart, el.selectionEnd, 'end');
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.focus();
-    }
-    else if (a === 'open-note-history') {
-        await showHistory(id);
-    }
-    else if (a === 'note-history') {
-        if (!confirm('未保存の本文変更は破棄して履歴を開きますか？'))
-            return;
-        await showHistory(id);
-    }
-    else if (a === 'history-back') {
-        dialog.close();
-        editor('notes', id);
-    }
-    else if (a === 'restore-note') {
-        const [nid, rev, version] = id.split(':');
-        if (confirm('この履歴を新しいバージョンとして復元しますか？')) {
-            await api(`/notes/${nid}/revisions/${rev}`, 'POST', { version: Number(version) });
+        else if (a === 'schedule-task') {
+            editor('events', '', today(), id);
+        }
+        else if (a === 'rich-mode') {
+            if (!vendor)
+                throw Error('リッチエディタには npm ci と npm run build が必要です');
+            if (!rich) {
+                const source = dialog.querySelector('[name=content]');
+                if (/```(?:mermaid|math)|\$/.test(source.value) && !confirm('数式・図などの特殊なMarkdownは変換で書式が変わる可能性があります。続けますか？'))
+                    return;
+                const host = dialog.querySelector('#rich-editor');
+                host.hidden = false;
+                rich = vendor.createEditor(host, source.value);
+                dialog.querySelector('#source-editor').hidden = true;
+            }
+        }
+        else if (a === 'source-mode') {
+            syncRich();
+        }
+        else if (a === 'md-format') {
+            syncRich();
+            const el = dialog.querySelector('[name=content]');
+            const picked = el.value.slice(el.selectionStart, el.selectionEnd);
+            const samples = { bold: '**' + (picked || '太字') + '**', heading: '\n## ' + (picked || '見出し') + '\n', table: '\n| 項目 | 内容 |\n| --- | --- |\n| A | B |\n', mermaid: '\n```mermaid\nflowchart TD\n  A[開始] --> B[完了]\n```\n', math: '$' + (picked || 'E=mc^2') + '$' };
+            el.setRangeText(samples[id], el.selectionStart, el.selectionEnd, 'end');
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.focus();
+        }
+        else if (a === 'open-note-history') {
+            await showHistory(id);
+        }
+        else if (a === 'note-history') {
+            if (!confirm('未保存の本文変更は破棄して履歴を開きますか？'))
+                return;
+            await showHistory(id);
+        }
+        else if (a === 'history-back') {
+            dialog.close();
+            editor('notes', id);
+        }
+        else if (a === 'restore-note') {
+            const [nid, rev, version] = id.split(':');
+            if (confirm('この履歴を新しいバージョンとして復元しますか？')) {
+                await api(`/notes/${nid}/revisions/${rev}`, 'POST', { version: Number(version) });
+                dialog.close();
+                await refresh();
+                flash('復元しました');
+            }
+        }
+        else if (a === 'delete-attachment') {
+            const [nid, aid] = id.split(':');
+            if (confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')) {
+                await api(`/notes/${nid}/attachments/${aid}`, 'DELETE');
+                await loadAttachments(nid);
+            }
+        }
+        else if (a === 'nav') {
+            view = id;
+            closeTrash();
+            filter = 'all';
+            search = '';
+            renderApp();
+            if (view === 'kiosk')
+                await loadDevices();
+        }
+        else if (a === 'refresh') {
+            await refresh();
+            if (view === 'notes' && trashedNotes)
+                await loadTrash();
+            if (view === 'kiosk')
+                await loadDevices();
+        }
+        else if (a === 'logout') {
+            await api('/logout', 'POST', {});
+            logoutView();
+        }
+        else if (a === 'kiosk-logout') {
+            await api('/kiosk/logout', 'POST', {});
+            logoutView();
+        }
+        else if (a === 'fullscreen') {
+            if (document.fullscreenElement)
+                await document.exitFullscreen();
+            else
+                await document.documentElement.requestFullscreen();
+        }
+        else if (a === 'new-task')
+            editor('tasks');
+        else if (a === 'edit-task')
+            editor('tasks', id);
+        else if (a === 'new-event')
+            editor('events', '', id);
+        else if (a === 'edit-event')
+            editor('events', id);
+        else if (a === 'new-note')
+            editor('notes');
+        else if (a === 'edit-note')
+            editor('notes', id);
+        else if (a === 'open-trash') {
+            await loadTrash();
+        }
+        else if (a === 'close-trash') {
+            closeTrash();
+            renderApp();
+            app.querySelector('[data-act="open-trash"]')?.focus();
+        }
+        else if (a === 'restore-trash') {
+            await api('/notes/' + id + '/restore', 'POST');
+            if (trashedNotes)
+                await loadTrash();
+            await refresh();
+            flash('ノートを復元しました');
+        }
+        else if (a === 'purge-note') {
+            if (!confirm('ノートと添付、編集履歴を完全に削除しますか？ この操作は取り消せません。'))
+                return;
+            await api('/notes/' + id + '/trash', 'DELETE');
+            if (trashedNotes)
+                await loadTrash();
+            flash('ノートを完全に削除しました');
+        }
+        else if (a === 'folder-toggle' || a === 'folder-select' || a === 'folder-all') {
+            if (a === 'folder-toggle') {
+                if (!expandedFolders.delete(id))
+                    expandedFolders.add(id);
+            }
+            else {
+                missingNote = false;
+                noteFolder = a === 'folder-all' ? null : id;
+                expandFolder(id);
+            }
+            renderApp();
+            Array.from(app.querySelectorAll('[data-act="' + a + '"]')).find(button => button.dataset.id === id)?.focus();
+        }
+        else if (a === 'select-note') {
+            missingNote = false;
+            noteId = id;
+            renderApp();
+            document.querySelector('.note-row.chosen')?.focus();
+        }
+        else if (a === 'close-dialog')
+            dialog.close();
+        else if (a === 'delete-item') {
+            const table = dialog.querySelector('form').dataset.table;
+            if (!confirm(table === 'notes' ? 'ノートをゴミ箱に移動しますか？' : '削除しますか？'))
+                return;
+            await api(`/${table}/${id}`, 'DELETE');
             dialog.close();
             await refresh();
-            flash('復元しました');
+            flash(table === 'notes' ? 'ゴミ箱に移動しました' : '削除しました');
         }
-    }
-    else if (a === 'delete-attachment') {
-        const [nid, aid] = id.split(':');
-        if (confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')) {
-            await api(`/notes/${nid}/attachments/${aid}`, 'DELETE');
-            await loadAttachments(nid);
+        else if (a === 'toggle-task') {
+            const t = state.tasks.find(t => t.id === id);
+            await mutate(`/tasks/${id}`, 'PUT', { ...t, status: t.status === 'done' ? 'todo' : 'done' });
         }
-    }
-    else if (a === 'nav') {
-        view = id;
-        filter = 'all';
-        search = '';
-        renderApp();
-        if (view === 'kiosk')
+        else if (a === 'filter') {
+            filter = id;
+            renderApp();
+        }
+        else if (a.startsWith('month-')) {
+            selectedDate = a === 'month-today' ? new Date() : new Date(selectedDate.getFullYear(), selectedDate.getMonth() + (a === 'month-prev' ? -1 : 1), 1);
+            renderApp();
+        }
+        else if (['start-task', 'start-free', 'start-break'].includes(a)) {
+            await mutate('/timer/start', 'POST', { task_id: a === 'start-task' ? id : null, kind: a === 'start-break' ? 'break' : 'focus', minutes: a === 'start-break' ? 5 : 25 });
+            flash('タイマーを開始しました');
+        }
+        else if (a === 'timer-action') {
+            await mutate('/timer/action', 'POST', { action: id, id: state.timer?.id });
+        }
+        else if (a === 'refresh-devices')
             await loadDevices();
-    }
-    else if (a === 'refresh') {
-        await refresh();
-        if (view === 'kiosk')
-            await loadDevices();
-    }
-    else if (a === 'logout') {
-        await api('/logout', 'POST', {});
-        logoutView();
-    }
-    else if (a === 'kiosk-logout') {
-        await api('/kiosk/logout', 'POST', {});
-        logoutView();
-    }
-    else if (a === 'fullscreen') {
-        if (document.fullscreenElement)
-            await document.exitFullscreen();
-        else
-            await document.documentElement.requestFullscreen();
-    }
-    else if (a === 'new-task')
-        editor('tasks');
-    else if (a === 'edit-task')
-        editor('tasks', id);
-    else if (a === 'new-event')
-        editor('events', '', id);
-    else if (a === 'edit-event')
-        editor('events', id);
-    else if (a === 'new-note')
-        editor('notes');
-    else if (a === 'edit-note')
-        editor('notes', id);
-    else if (a === 'folder-toggle' || a === 'folder-select' || a === 'folder-all') {
-        if (a === 'folder-toggle') {
-            if (!expandedFolders.delete(id))
-                expandedFolders.add(id);
+        else if (a === 'revoke-device') {
+            if (confirm('この端末の登録を解除しますか？')) {
+                await api('/devices/' + id, 'DELETE');
+                await loadDevices();
+            }
         }
-        else {
-            missingNote = false;
-            noteFolder = a === 'folder-all' ? null : id;
-            expandFolder(id);
+        else if (a === 'export') {
+            const data = await api('/export');
+            download('workspace-' + today() + '.json', JSON.stringify(data, null, 2), 'application/json');
         }
-        renderApp();
-        Array.from(app.querySelectorAll('[data-act="' + a + '"]')).find(button => button.dataset.id === id)?.focus();
-    }
-    else if (a === 'select-note') {
-        missingNote = false;
-        noteId = id;
-        renderApp();
-        document.querySelector('.note-row.chosen')?.focus();
-    }
-    else if (a === 'close-dialog')
-        dialog.close();
-    else if (a === 'delete-item') {
-        if (!confirm('削除しますか？'))
-            return;
-        const table = dialog.querySelector('form').dataset.table;
-        await api(`/${table}/${id}`, 'DELETE');
-        dialog.close();
-        await refresh();
-        flash('削除しました');
-    }
-    else if (a === 'toggle-task') {
-        const t = state.tasks.find(t => t.id === id);
-        await mutate(`/tasks/${id}`, 'PUT', { ...t, status: t.status === 'done' ? 'todo' : 'done' });
-    }
-    else if (a === 'filter') {
-        filter = id;
-        renderApp();
-    }
-    else if (a.startsWith('month-')) {
-        selectedDate = a === 'month-today' ? new Date() : new Date(selectedDate.getFullYear(), selectedDate.getMonth() + (a === 'month-prev' ? -1 : 1), 1);
-        renderApp();
-    }
-    else if (['start-task', 'start-free', 'start-break'].includes(a)) {
-        await mutate('/timer/start', 'POST', { task_id: a === 'start-task' ? id : null, kind: a === 'start-break' ? 'break' : 'focus', minutes: a === 'start-break' ? 5 : 25 });
-        flash('タイマーを開始しました');
-    }
-    else if (a === 'timer-action') {
-        await mutate('/timer/action', 'POST', { action: id, id: state.timer?.id });
-    }
-    else if (a === 'refresh-devices')
-        await loadDevices();
-    else if (a === 'revoke-device') {
-        if (confirm('この端末の登録を解除しますか？')) {
-            await api('/devices/' + id, 'DELETE');
-            await loadDevices();
+        else if (a === 'export-ics')
+            exportIcs(state.events);
+        else if (a === 'export-note') {
+            const n = state.notes.find(n => n.id === id);
+            download(n.title.replace(/[\\/:*?"<>|]/g, '_') + '.md', n.content, 'text/markdown;charset=utf-8');
         }
     }
-    else if (a === 'export') {
-        const data = await api('/export');
-        download('workspace-' + today() + '.json', JSON.stringify(data, null, 2), 'application/json');
+    catch (e) {
+        flash(errorMessage(e), true);
     }
-    else if (a === 'export-ics')
-        exportIcs();
-    else if (a === 'export-note') {
-        const n = state.notes.find(n => n.id === id);
-        download(n.title.replace(/[\\/:*?"<>|]/g, '_') + '.md', n.content, 'text/markdown;charset=utf-8');
-    }
-}
-catch (e) {
-    flash(e.message, true);
-} });
+});
 document.addEventListener('submit', async (ev) => { ev.preventDefault(); const f = ev.target; if (f.dataset.pending)
     return; f.dataset.pending = '1'; try {
     if (f.id === 'edit-form')
         syncRich();
-    const data = Object.fromEntries(new FormData(f));
+    const data = {};
+    for (const [key, value] of new FormData(f)) {
+        if (typeof value === 'string')
+            data[key] = value;
+    }
     if (f.id === 'login-form') {
         await api(kioskMode ? '/kiosk/pair' : '/login', 'POST', kioskMode ? { code: data.credential } : { password: data.credential });
         await refresh();
@@ -546,7 +486,9 @@ document.addEventListener('submit', async (ev) => { ev.preventDefault(); const f
                 payload.end_at = new Date(String(payload.end_at)).toISOString();
             }
         }
-        const result = await api('/' + table + (id ? '/' + id : ''), id ? 'PUT' : 'POST', payload);
+        const result = id ? { id } : await api('/' + table, 'POST', payload);
+        if (id)
+            await api('/' + table + '/' + id, 'PUT', payload);
         if (table === 'notes') {
             missingNote = false;
             noteId = id || result.id;
@@ -573,7 +515,7 @@ document.addEventListener('submit', async (ev) => { ev.preventDefault(); const f
     }
 }
 catch (e) {
-    flash(e.message, true);
+    flash(errorMessage(e), true);
 }
 finally {
     delete f.dataset.pending;
@@ -616,7 +558,7 @@ document.addEventListener('change', ev => { const el = ev.target; if (el.name ==
 } if (el.dataset.boardTask) {
     const t = state.tasks.find(t => t.id === el.dataset.boardTask);
     if (t)
-        void mutate('/tasks/' + t.id, 'PUT', { ...t, status: el.value }).catch(e => flash(e.message, true));
+        void mutate('/tasks/' + t.id, 'PUT', { ...t, status: el.value }).catch(e => flash(errorMessage(e), true));
     return;
 } if (el.name === 'all_day') {
     const start = dialog.querySelector('[name=start_at]'), end = dialog.querySelector('[name=end_at]');
@@ -668,20 +610,17 @@ async function loadAttachments(id) { try {
     const target = dialog.querySelector('#attachments-list');
     if (!target || dialog.querySelector('form')?.dataset.id !== id)
         return;
-    target.innerHTML = data.map((a) => `<div class="attachment-row"><a href="/api/attachments/${esc(a.id)}?download=1">${esc(a.filename)}</a><small>${Math.ceil(a.size_bytes / 1024)} KB</small>${button('削除', 'delete-attachment', id + ':' + a.id, 'danger')}</div>`).join('') || '<small>添付なし</small>';
+    target.innerHTML = data.map(a => `<div class="attachment-row"><a href="/api/attachments/${esc(a.id)}?download=1">${esc(a.filename)}</a><small>${Math.ceil(a.size_bytes / 1024)} KB</small>${button('削除', 'delete-attachment', id + ':' + a.id, 'danger')}</div>`).join('') || '<small>添付なし</small>';
 }
 catch (e) {
-    flash(e.message, true);
+    flash(errorMessage(e), true);
 } }
 async function uploadFiles(input) { const id = dialog.querySelector('form')?.dataset.id; if (!id)
     return; input.disabled = true; try {
     for (const file of Array.from(input.files || [])) {
         if (file.size > 10 * 1024 * 1024)
             throw Error('添付は10 MiBまでです');
-        const r = await fetch(`/api/notes/${id}/attachments?filename=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'X-Workspace': '1', 'Content-Type': 'application/octet-stream' }, body: file });
-        const a = await r.json();
-        if (!r.ok)
-            throw Error(a.error);
+        const a = await upload(`/notes/${id}/attachments?filename=${encodeURIComponent(file.name)}`, file);
         if (dialog.querySelector('form')?.dataset.id !== id || !dialog.open)
             break;
         syncRich();
@@ -693,7 +632,7 @@ async function uploadFiles(input) { const id = dialog.querySelector('form')?.dat
     flash('添付を保存しました。本文も保存してください。');
 }
 catch (e) {
-    flash(e.message, true);
+    flash(errorMessage(e), true);
 }
 finally {
     input.disabled = false;
@@ -702,7 +641,7 @@ finally {
 } }
 async function showHistory(id) { const n = state.notes.find(n => n.id === id); if (!n)
     return; const revisions = await api(`/notes/${id}/revisions`); if (dialog.open)
-    dialog.close(); rich?.destroy(); rich = undefined; dialog.innerHTML = `<div class="dialog-head"><h2>編集履歴 / ${esc(n.title)}</h2>${button('戻る', 'history-back', id)}</div><div class="dialog-body"><p>現在 v${n.version}。復元は本文・タイトル・フォルダ・タグ・ピン留めに適用します。公開設定・関連タスク・添付は復元しません。</p>${revisions.map((r) => `<details class="revision"><summary>v${r.version} ・ ${esc(new Date(r.updated_at).toLocaleString('ja-JP'))} ・ ${esc(r.title)}</summary><pre>${esc(r.content)}</pre>${button('この版を復元', 'restore-note', id + ':' + r.version + ':' + n.version)}</details>`).join('') || empty('履歴なし')}</div>`; dialog.showModal(); }
+    dialog.close(); rich?.destroy(); rich = undefined; dialog.innerHTML = `<div class="dialog-head"><h2>編集履歴 / ${esc(n.title)}</h2>${button('戻る', 'history-back', id)}</div><div class="dialog-body"><p>現在 v${n.version}。復元は本文・タイトル・フォルダ・タグ・ピン留めに適用します。公開設定・関連タスク・添付は復元しません。</p>${revisions.map(r => `<details class="revision"><summary>v${r.version} ・ ${esc(new Date(r.updated_at).toLocaleString('ja-JP'))} ・ ${esc(r.title)}</summary><pre>${esc(r.content)}</pre>${button('この版を復元', 'restore-note', id + ':' + r.version + ':' + n.version)}</details>`).join('') || empty('履歴なし')}</div>`; dialog.showModal(); }
 document.addEventListener('dragstart', ev => { const el = ev.target.closest('[data-task]'); if (!el || !ev.dataTransfer)
     return; dragging = true; ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', el.dataset.task || ''); });
 document.addEventListener('dragend', () => { dragging = false; document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target')); });
@@ -718,4 +657,4 @@ document.addEventListener('drop', ev => { const el = ev.target.closest('[data-dr
     return; if (el.dataset.dropDate)
     editor('events', '', el.dataset.dropDate, t.id);
 else if (el.dataset.dropStatus && t.status !== el.dataset.dropStatus)
-    void mutate('/tasks/' + t.id, 'PUT', { ...t, status: el.dataset.dropStatus }).catch(e => flash(e.message, true)); });
+    void mutate('/tasks/' + t.id, 'PUT', { ...t, status: el.dataset.dropStatus }).catch(e => flash(errorMessage(e), true)); });

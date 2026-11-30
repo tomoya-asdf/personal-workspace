@@ -10,6 +10,7 @@ export default defineConfig({
       APP_PASSWORD: 'workspace-browser-fixture',
       DB_DRIVER: 'sqlite',
       SQLITE_PATH: ':memory:',
+      BACKUP_INTERVAL_HOURS: '0',
       COOKIE_SECURE: 'false',
       HOST: '127.0.0.1',
       PORT: '18080',

@@ -48,7 +48,7 @@ pub fn check() -> Result<()> {
     };
     println!("{url}");
     if super::boolean("ブラウザーで開きますか", true)? {
-        super::open_browser(&url)?;
+        super::browser::open_browser(&url)?;
     }
     Ok(())
 }

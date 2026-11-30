@@ -1,0 +1,64 @@
+import { button, dateLabel, empty, esc } from '../format.js';
+import { markdown } from './markdown.js';
+export function folderPath(folder) { return folder.split('/').filter(Boolean).join('/'); }
+export function inFolder(path, folder) { return path === folder || !!folder && path.startsWith(folder + '/'); }
+function noteTree(notes, noteFolder, expandedFolders) {
+    const root = { name: '', path: '', count: 0, children: new Map() };
+    let unfiled = 0;
+    for (const note of notes) {
+        const path = folderPath(note.folder || '');
+        if (!path) {
+            unfiled++;
+            continue;
+        }
+        let parent = root;
+        for (const name of path.split('/')) {
+            let node = parent.children.get(name);
+            if (!node) {
+                node = { name, path: parent.path ? parent.path + '/' + name : name, count: 0, children: new Map() };
+                parent.children.set(name, node);
+            }
+            node.count++;
+            parent = node;
+        }
+    }
+    const entry = (label, count, path) => `<button type="button" class="folder-link" data-act="${path === null ? 'folder-all' : 'folder-select'}" data-id="${esc(path)}" aria-pressed="${noteFolder === path}"><span>${esc(label)}</span><small>${count}</small></button>`;
+    const branch = (node) => {
+        const folders = [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+        return `<ul>${folders.map(folder => {
+            const open = expandedFolders.has(folder.path);
+            const toggle = folder.children.size ? `<button type="button" class="folder-toggle" data-act="folder-toggle" data-id="${esc(folder.path)}" aria-label="${esc(folder.name)} のサブフォルダ" aria-expanded="${open}">${open ? '▾' : '▸'}</button>` : '';
+            return `<li class="folder-node"><div class="folder-line">${toggle}${entry(folder.name, folder.count, folder.path)}</div>${open && folder.children.size ? branch(folder) : ''}</li>`;
+        }).join('')}</ul>`;
+    };
+    return `<nav class="folder-tree" aria-label="フォルダ">${entry('すべてのノート', notes.length, null)}${entry('未分類', unfiled, '')}${root.children.size ? branch(root) : ''}</nav>`;
+}
+export function renderTrash(trash) {
+    const rows = trash.map(note => {
+        const deleted = new Date(note.deleted_at).toLocaleString('ja-JP');
+        return `<div class="history-row"><div class="grow"><strong>${esc(note.title)}</strong>
+      <small>${esc(note.folder || '未分類')} ・ 削除 ${esc(deleted)}</small></div>
+      ${button('復元', 'restore-trash', note.id)}${button('完全に削除', 'purge-note', note.id, 'danger')}</div>`;
+    });
+    return `<section class="panel"><div class="panel-head"><h2>ゴミ箱</h2>${button('ノートに戻る', 'close-trash')}</div>
+    ${rows.join('') || empty('ゴミ箱は空です')}</section>`;
+}
+export function renderNotes({ notes, tasks, search, noteId, noteFolder, missingNote, expandedFolders }) {
+    const query = search.toLowerCase();
+    const list = notes.filter(n => {
+        const path = folderPath(n.folder || '');
+        return (noteFolder === null || inFolder(path, noteFolder))
+            && `${n.title} ${n.content} ${n.folder} ${n.tags}`.toLowerCase().includes(query);
+    });
+    const n = missingNote ? undefined : list.find(item => item.id === noteId) || list[0];
+    return `<div class="notes-layout">
+    <section class="panel note-list">
+      <div class="panel-head"><h2>フォルダ</h2><div class="row">${button('ゴミ箱', 'open-trash')}${button('＋ ノート追加', 'new-note', '', 'primary')}</div></div>
+      ${noteTree(notes, noteFolder, expandedFolders)}
+      <label>検索<input id="search" class="search" value="${esc(search)}" placeholder="この一覧から検索"></label>
+      <div id="note-list">${list.map(item => `<button class="note-row ${n?.id === item.id ? 'chosen' : ''}" data-act="select-note" data-id="${esc(item.id)}" aria-pressed="${n?.id === item.id}"><strong>${item.pinned ? '★ ' : ''}${esc(item.title)}</strong><small>${esc(item.folder || '未分類')}${item.tags ? ' ・ ' + esc(item.tags) : ''}</small></button>`).join('') || empty('該当するノートはありません')}</div>
+    </section>
+    <section class="panel note-content">${n ? `<div class="panel-head"><div><p class="eyebrow">${esc(n.folder || '未分類')}</p><h2>${esc(n.title)}</h2></div><div class="row">${button('履歴', 'open-note-history', n.id)}${button('MD出力', 'export-note', n.id)}${button('編集', 'edit-note', n.id, 'primary')}</div></div>
+      <div class="markdown">${markdown(n.content)}</div><p class="muted small">更新 ${dateLabel(n.updated_at)}${n.kiosk ? ' ・ Kiosk表示' : ''}${n.task_id ? ' ・ 関連タスク ' + esc(tasks.find(t => t.id === n.task_id)?.title || '') : ''}</p>` : empty('表示するノートを選択してください')}</section>
+  </div>`;
+}

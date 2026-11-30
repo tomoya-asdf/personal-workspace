@@ -47,8 +47,12 @@ node --env-file=.env --experimental-strip-types src/server.ts
 | `HOST` / `PORT` | Node.jsを直接起動するときの待受先 |
 | `DB_DRIVER` / `SQLITE_PATH` | 直接起動の既定は `sqlite` / `data/workspace.sqlite`。PostgreSQLは `postgres` と通常の `PG*` 変数を使用 |
 | `COOKIE_SECURE` | HTTPSで公開する場合は `true` |
+| `BACKUP_INTERVAL_HOURS` / `BACKUP_RETENTION` | 自動バックアップの間隔と保持数。既定は24時間ごとに7件 |
+| `BACKUP_DIR` | Node.jsで直接起動するときのバックアップ保存先。既定は `backups/` |
 
 ## WebとKiosk
+
+ノートの編集画面から「ゴミ箱に移動」を選べます。ノート画面の「ゴミ箱」から、添付と編集履歴ごと復元するか、完全に削除できます。
 
 左メニューから予定・タスク・ノート・ポモドーロを操作します。予定とタスクの登録時には、保存済みカテゴリを選ぶか、新しいカテゴリを入力します。ホーム、カレンダー、タスク、集中タイマー、Kioskでカテゴリを絞り込めます。ノートは `仕事/会議` のように `/` 区切りでフォルダを指定し、ツリーから一覧を絞り込めます。
 

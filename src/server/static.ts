@@ -1,0 +1,29 @@
+import { readFile } from 'node:fs/promises';
+import { extname, resolve } from 'node:path';
+import { fail, type RequestContext } from './http.ts';
+
+const files=new Set([
+  '/style.css','/manifest.webmanifest','/icon.svg',
+  '/assets/app.js','/assets/api.js','/assets/export.js','/assets/format.js',
+  '/assets/recurrence.js','/assets/enhancements.js',
+  '/assets/notes/markdown.js','/assets/notes/view.js',
+]);
+const types:Record<string,string>={
+  '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
+  '.js':'text/javascript; charset=utf-8','.webmanifest':'application/manifest+json',
+  '.svg':'image/svg+xml','.woff2':'font/woff2','.woff':'font/woff','.ttf':'font/ttf',
+  '.png':'image/png','.gif':'image/gif','.txt':'text/plain; charset=utf-8',
+};
+
+export async function staticPage({res,p,m}:RequestContext){
+  if(p==='/kiosk'){
+    res.setHeader('Content-Security-Policy',String(res.getHeader('Content-Security-Policy')).replace("img-src 'self' data:",'img-src data:'));
+  }
+  if(m!=='GET'&&m!=='HEAD')fail(405,'Method not allowed');
+  const file=p==='/'||p==='/kiosk'?'index.html'
+    : files.has(p)||/^\/assets\/vendor\/[a-zA-Z0-9_.-]+$/.test(p)?p.slice(1):undefined;
+  if(!file)fail(404,'Not found');
+  const data=await readFile(resolve('public',file)).catch(()=>fail(404,'Not found'));
+  res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});
+  return res.end(m==='HEAD'?undefined:data);
+}

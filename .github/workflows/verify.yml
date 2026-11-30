@@ -114,13 +114,17 @@ jobs:
           persist-credentials: false
       - run: docker compose up --build --wait --wait-timeout 180
       - run: curl --fail --silent http://127.0.0.1:8080/health
-      - name: Validate PostgreSQL dump and restore
+      - name: Restore the automatic PostgreSQL backup
         run: |
           set -euo pipefail
-          docker compose exec -T db pg_dump -U workspace -Fc workspace > "$RUNNER_TEMP/test.dump"
+          for attempt in {1..30}; do
+            if docker compose exec -T app sh -c 'cat /app/backups/workspace-*.dump' > "$RUNNER_TEMP/test.dump"; then break; fi
+            sleep 1
+          done
+          test -s "$RUNNER_TEMP/test.dump"
           docker compose exec -T db createdb -U workspace restored_fixture
           docker compose exec -T db pg_restore -U workspace -d restored_fixture --exit-on-error < "$RUNNER_TEMP/test.dump"
-          docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM note_revisions'
+          test "$(docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -Atc 'SELECT max(version) FROM schema_migrations')" = 2
       - if: failure()
         run: docker compose logs --tail=50
       - if: always()

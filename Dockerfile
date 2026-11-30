@@ -10,9 +10,11 @@ COPY LICENSE ./
 COPY licenses/toast-ui-editor-3.2.2.txt ./licenses/
 RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune --omit=dev --no-audit --no-fund
 
-FROM node:24.22.3-bookworm-slim
+FROM node:24.22.3-trixie-slim
 WORKDIR /app
 ENV NODE_ENV=production
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client-17 \
+    && rm -rf /var/lib/apt/lists/* && install -d -m 0700 -o node -g node /app/backups
 COPY --from=build /app/package.json /app/LICENSE ./
 COPY --from=build /app/src ./src
 COPY --from=build /app/public ./public

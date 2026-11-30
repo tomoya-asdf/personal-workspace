@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { openDb } from '../src/db.ts';
 import { version } from '../src/version.ts';
@@ -36,7 +36,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
   process.env.DB_DRIVER=driver;
   process.env.SQLITE_PATH=sqlitePath;
   let proc; const base=`http://127.0.0.1:${port}`;
-  async function start(){proc=spawn(process.execPath,['--experimental-strip-types','src/server.ts'],{env:{...process.env,DB_DRIVER:driver,SQLITE_PATH:currentPath,APP_PASSWORD:'test-secret',PORT:String(port),HOST:'127.0.0.1',COOKIE_SECURE:'false'},stdio:['ignore','ignore','inherit']});for(let i=0;i<80;i++){try{if((await fetchFixture(base+'/health')).ok)return;}catch{}await delay(100);}throw Error('server did not start');}
+  async function start(settings={}){proc=spawn(process.execPath,['--experimental-strip-types','src/server.ts'],{env:{...process.env,DB_DRIVER:driver,SQLITE_PATH:currentPath,APP_PASSWORD:'test-secret',PORT:String(port),HOST:'127.0.0.1',COOKIE_SECURE:'false',BACKUP_INTERVAL_HOURS:'0',...settings},stdio:['ignore','ignore','inherit']});for(let i=0;i<80;i++){try{if((await fetchFixture(base+'/health')).ok)return;}catch{}await delay(100);}throw Error('server did not start');}
   async function stop(){if(proc&&proc.exitCode===null){proc.kill('SIGTERM');await once(proc,'exit');}}
   let admin='',kiosk=''; async function req(path,method='GET',data,auth=admin,expect=200,header=true){const r=await fetchFixture(base+'/api'+path,{method,headers:{'Content-Type':'application/json',...(header?{'X-Workspace':'1'}:{}),...(auth?{cookie:auth}:{})},...(data!==undefined?{body:JSON.stringify(data)}:{})});const j=await r.json();assert.equal(r.status,expect,JSON.stringify(j));return {j,c:r.headers.get('set-cookie')?.split(';')[0]};}
   const firstSchema=`CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, priority TEXT NOT NULL, due_date TEXT, estimate_minutes INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL DEFAULT '', kiosk INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE events (id TEXT PRIMARY KEY,title TEXT NOT NULL,start_at TEXT NOT NULL,end_at TEXT NOT NULL,all_day INTEGER NOT NULL DEFAULT 0,color TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,kiosk INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL); INSERT INTO events(id,title,start_at,end_at,all_day,color,created_at,updated_at) VALUES ('abcdef00','旧版予定','2026-11-01','2026-11-02',1,'blue','2026-11-01','2026-11-01');
@@ -51,6 +51,8 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     assert.equal(legacyNote.content,'旧版本文');
     assert.equal(legacyNote.version,1);
     await req('/notes/abcdef01','DELETE');
+    assert.deepEqual((await req('/notes/trash')).j.map(note=>note.id),['abcdef01']);
+    await req('/notes/abcdef01/trash','DELETE');
     const t={title:'テスト作業',status:'todo',priority:'high',due_date:'2026-12-01',estimate_minutes:25,category:'公開カテゴリ',kiosk:true};const tid=(await req('/tasks','POST',t,admin,201)).j.id;await req('/tasks','POST',{title:'',status:'todo'},admin,400);await req('/tasks','POST',{title:'bad date',due_date:'2026-02-30'},admin,400);await req('/tasks/'+tid,'PUT',{...t,status:'doing'});
     const event={title:'予定',all_day:true,start_at:'2026-11-29',end_at:'2026-11-30',task_id:tid,category:'公開カテゴリ',kiosk:true};const eid=(await req('/events','POST',event,admin,201)).j.id;await req('/events','POST',{...event,end_at:event.start_at},admin,400);const privateId=(await req('/events','POST',{...event,title:'秘密',category:'非公開カテゴリ',kiosk:false},admin,201)).j.id;
     const note={title:'技術ノート',content:'# 見出し\n<script>alert(1)</script>',task_id:tid,kiosk:true,pinned:true};const nid=(await req('/notes','POST',note,admin,201)).j.id;await req('/notes/'+nid,'PUT',{...note,version:1,content:'更新'});await req('/notes/'+nid,'PUT',{...note,version:1},admin,409);
@@ -82,7 +84,90 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await req('/events/'+eid,'PUT',{...legacyEvent,repeat_rule:'weekly',repeat_until:'2026-12-31'});
     await req('/events/'+eid,'PUT',{...event,category:'x'.repeat(101)},admin,400);await req('/events/'+eid,'PUT',{...event,repeat_rule:'daily',repeat_until:'2026-11-28'},admin,400);
     const watch=(await req('/watch')).j;assert.equal(watch.events.find(e=>e.id===eid).repeat_rule,'weekly');assert.equal(watch.notes,undefined);await req('/watch','GET',undefined,kiosk,401);
-    const ex=(await req('/export')).j;assert.equal(ex.events.length,2);assert.equal(ex.timer_sessions[0].task_id,tid);await stop();if(!postgres){currentPath=join(dir,'restored.db');const source=new DatabaseSync(sqlitePath,{readOnly:true});try{await backup(source,currentPath);}finally{source.close();}}await start();const persisted=(await req('/state')).j;assert.equal(persisted.notes[0].version,3);assert.equal(persisted.events.find(e=>e.id===eid).repeat_rule,'weekly');assert.equal(persisted.events.find(e=>e.id===eid).category,'公開カテゴリ');assert.equal((await req('/notes/'+nid+'/attachments')).j[0].id,attachment.id);assert.equal((await req('/notes/'+nid+'/revisions')).j.length,2);assert.equal(persisted.tasks[0].status,'doing');assert.equal(persisted.history.find(h=>h.id===timer.id).status,'stopped');await req('/tasks/'+tid,'DELETE');const after=(await req('/state')).j;assert.equal(after.events.find(e=>e.id===eid).task_id,null);assert.equal(after.history.find(h=>h.id===timer.id).task_title,'テスト作業');await req('/events/'+privateId,'DELETE');await req('/notes/'+nid,'DELETE');assert.equal((await fetchFixture(base+attachment.url,{headers:{cookie:admin}})).status,404);await req('/logout','POST',{});await req('/state','GET',undefined,admin,401);
+    const ex=(await req('/export')).j;assert.equal(ex.events.length,2);assert.equal(ex.timer_sessions[0].task_id,tid);
+    const trashPath='/notes/'+nid;
+    const device=(await req('/devices','POST',{name:'ゴミ箱公開確認'},admin,201)).j;
+    const displaySession=(await req('/kiosk/pair','POST',{code:device.code},'')).c;
+    await req(trashPath+'/trash','DELETE',undefined,admin,404);
+    await req(trashPath,'DELETE');
+    await req(trashPath,'DELETE',undefined,admin,404);
+    await req(trashPath,'PUT',{...note,version:3},admin,409);
+    await req('/notes/trash','GET',undefined,displaySession,401);
+    assert.deepEqual((await req('/kiosk/state','GET',undefined,displaySession)).j.notes,[]);
+    assert.deepEqual((await req('/state')).j.notes,[]);
+    const trashed=(await req('/notes/trash')).j[0];
+    assert.equal(trashed.id,nid);
+    assert.ok(Number.isFinite(Date.parse(trashed.deleted_at)));
+    const exported=(await req('/export')).j;
+    assert.deepEqual([exported.notes,exported.note_revisions,exported.attachments],[[],[],[]]);
+    await req(trashPath+'/revisions','GET',undefined,admin,404);
+    await req(trashPath+'/attachments','GET',undefined,admin,404);
+    assert.equal((await fetchFixture(base+attachment.url,{headers:{cookie:admin}})).status,404);
+    await stop();
+    if(!postgres){
+      const backupDir=join(dir,'backups');
+      const old='workspace-20000101T000000000Z-00000000-0000-0000-0000-000000000000.sqlite';
+      await mkdir(backupDir);
+      await writeFile(join(backupDir,old),'old backup fixture');
+      await writeFile(join(backupDir,'manual.sqlite'),'manual backup fixture');
+      await start({BACKUP_INTERVAL_HOURS:'24',BACKUP_RETENTION:'1',BACKUP_DIR:backupDir});
+      let files=[];
+      for(let attempt=0;attempt<80;attempt++){
+        files=(await readdir(backupDir)).sort();
+        if(files.length===2&&!files.includes(old))break;
+        await delay(50);
+      }
+      assert.match(files[1],/^workspace-.*\.sqlite$/);
+      assert.equal(files[0],'manual.sqlite');
+      assert.notEqual(files[1],old);
+      await stop();
+      await start({BACKUP_INTERVAL_HOURS:'24',BACKUP_RETENTION:'1',BACKUP_DIR:backupDir});
+      await stop();
+      assert.deepEqual((await readdir(backupDir)).sort(),files);
+      currentPath=join(dir,'restored.db');
+      await cp(join(backupDir,files[1]),currentPath);
+      process.env.SQLITE_PATH=currentPath;
+      const snapshot=new DatabaseSync(currentPath,{readOnly:true});
+      try{
+        assert.equal(snapshot.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+        assert.equal(snapshot.prepare('SELECT data_base64 FROM attachments WHERE id=?').get(attachment.id).data_base64,raw.toString('base64'));
+      }finally{snapshot.close();}
+    }
+    await start();
+    const check=await openDb();
+    try{
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2]);
+    }finally{await check.close();}
+    assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
+    await req(trashPath+'/restore','POST');
+    await req(trashPath+'/restore','POST',undefined,admin,404);
+    assert.deepEqual((await req('/notes/trash')).j,[]);
+    assert.equal((await req('/kiosk/state','GET',undefined,displaySession)).j.notes[0].id,nid);
+    const persisted=(await req('/state')).j;
+    assert.equal(persisted.notes[0].version,3);
+    assert.equal(persisted.events.find(e=>e.id===eid).repeat_rule,'weekly');
+    assert.equal(persisted.events.find(e=>e.id===eid).category,'公開カテゴリ');
+    assert.equal((await req(trashPath+'/attachments')).j[0].id,attachment.id);
+    assert.equal((await req(trashPath+'/revisions')).j.length,2);
+    assert.equal(persisted.tasks[0].status,'doing');
+    assert.equal(persisted.history.find(h=>h.id===timer.id).status,'stopped');
+    await req('/tasks/'+tid,'DELETE');
+    const after=(await req('/state')).j;
+    assert.equal(after.events.find(e=>e.id===eid).task_id,null);
+    assert.equal(after.history.find(h=>h.id===timer.id).task_title,'テスト作業');
+    await req('/events/'+privateId,'DELETE');
+    await req(trashPath,'DELETE');
+    await req(trashPath+'/trash','DELETE');
+    await req(trashPath+'/restore','POST',undefined,admin,404);
+    assert.deepEqual((await req('/notes/trash')).j,[]);
+    assert.equal((await fetchFixture(base+attachment.url,{headers:{cookie:admin}})).status,404);
+    const stored=await openDb();
+    try{
+      assert.deepEqual(await stored.all('SELECT id FROM attachments WHERE note_id=?',[nid]),[]);
+      assert.deepEqual(await stored.all('SELECT version FROM note_revisions WHERE note_id=?',[nid]),[]);
+    }finally{await stored.close();}
+    await req('/logout','POST',{});
+    await req('/state','GET',undefined,admin,401);
     admin=(await req('/login','POST',{password:'test-secret'},'')).c;
     const nextDevice=(await req('/devices','POST',{name:'解除テスト'},admin,201)).j;
     const nextKiosk=(await req('/kiosk/pair','POST',{code:nextDevice.code},'')).c;
@@ -91,5 +176,9 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     const codes=await Promise.all(Array.from({length:12},()=>fetchFixture(base+'/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Workspace':'1'},body:JSON.stringify({password:'wrong'})}).then(r=>r.status)));
     assert.equal(codes.filter(code=>code===401).length,10);
     assert.equal(codes.filter(code=>code===429).length,2);
-  }finally{await stop();if(scope)await scope.end();await rm(dir,{recursive:true,force:true});}
+  }finally{
+    await stop();
+    if(scope){await scope.query('DROP SCHEMA '+schema+' CASCADE');await scope.end();}
+    await rm(dir,{recursive:true,force:true});
+  }
 });

@@ -20,6 +20,8 @@ WindowsのMSVC版で `VCRUNTIME140.dll` などが見つからない場合は、[
 
 操作可能なサブコマンドは `workspace --help` で確認できます。`workspace tasks` はタスク一覧、`workspace view <id>` はノート閲覧、`workspace edit <id>` はノート編集です。「ノートを閲覧」は、既定のブラウザーでMarkdownを描画したページを開きます。ブラウザーで未ログインの場合は、そのページでログインしてください。ZIPから展開したEXEで使う場合は `./PersonalWorkspace-Ver.<バージョン>.exe --help` のように指定します。
 
+WindowsではノートへのURLを既定のブラウザーで開きます。CLIとは別に、ブラウザー側のログインが必要です。
+
 ## 更新
 
 「アップデートを確認」または `workspace update` で、公開済みの最新版を確認してGitHubの配布ページを開けます。ZIPを展開し、新しいEXEを起動します。接続先と有効なログインセッションはWindowsでは `%LOCALAPPDATA%\PersonalWorkspace` に保存されるため、新しいEXEでも利用できます。

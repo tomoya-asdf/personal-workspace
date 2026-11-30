@@ -18,6 +18,7 @@ use std::{
     time::Duration as Wait,
 };
 
+mod browser;
 mod notification;
 mod profile;
 mod ui;
@@ -644,25 +645,8 @@ fn calendar(api: &Api) -> Result<()> {
     }
 }
 fn view_note(api: &Api, note: &Value) -> Result<()> {
-    let mut url = api.base.clone();
-    url.query_pairs_mut().append_pair("note", val(note, "id"));
-    open_browser(url.as_str())
-}
-
-pub(crate) fn open_browser(url: &str) -> Result<()> {
-    #[cfg(windows)]
-    let program = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let program = "xdg-open";
-    Command::new(program)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("ブラウザーを開けません")?;
-    Ok(())
+    let url = browser::note_url(&api.base, val(note, "id"));
+    browser::open_browser(url.as_str())
 }
 fn editor_command() -> Result<Vec<String>> {
     if let Ok(exe) = env::var("WORKSPACE_EDITOR") {

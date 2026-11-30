@@ -1,0 +1,57 @@
+import type { RequestContext } from './http.ts';
+import { body, fail, json } from './http.ts';
+import { randomUUID } from 'node:crypto';
+import type { Queries, Value } from '../database/connection.ts';
+import { now } from './security.ts';
+import { choice, date, flag, instant, integer, taskId, text } from './validation.ts';
+type Table='tasks'|'events'|'notes';
+
+async function fields(db:Queries,table:Table,b:Record<string,unknown>):Promise<Record<string,Value>>{
+  const common={title:text(b.title,200,true)};
+  if(table==='notes')return {...common,content:text(b.content,250000),folder:text(b.folder,100),tags:text(b.tags,300),task_id:await taskId(db,b.task_id),pinned:flag(b.pinned),kiosk:flag(b.kiosk)};
+  const category:Record<string,Value>=b.category===undefined?{}:{category:text(b.category,100)};
+  if(table==='tasks')return {...common,description:text(b.description,20000),status:choice(b.status,['todo','doing','done'],'todo'),priority:choice(b.priority,['low','normal','high'],'normal'),due_date:date(b.due_date),estimate_minutes:integer(b.estimate_minutes,0,100000),...category,kiosk:flag(b.kiosk)};
+  const all_day=flag(b.all_day);
+  const start_at=all_day?date(b.start_at):instant(b.start_at);
+  const end_at=all_day?date(b.end_at):instant(b.end_at);
+  if(!start_at||!end_at||end_at<=start_at)fail(400,'終了は開始より後にしてください（終日予定の終了日は含みません）');
+  const repeat_rule=choice(b.repeat_rule,['none','daily','weekly','monthly','yearly'],'none');
+  const repeat_until=repeat_rule==='none'?null:date(b.repeat_until);
+  if(repeat_until&&repeat_until<(all_day?start_at:new Date(Date.parse(start_at)+9*3600000).toISOString().slice(0,10)))fail(400,'繰り返し終了日が開始日より前です');
+  return {...common,start_at,end_at,all_day,repeat_rule,repeat_until,color:choice(b.color,['blue','green','purple','orange','red'],'blue'),description:text(b.description,20000),task_id:await taskId(db,b.task_id),...category,kiosk:flag(b.kiosk)};
+}
+
+export async function records({db,req,res,p,m}:RequestContext) {
+  const match=p.match(/^\/api\/(tasks|events|notes)(?:\/([a-f0-9-]+))?$/);
+  if(!match)return;
+  const table=match[1] as Table;
+  const id=match[2];
+  const note=table==='notes';
+  if(m==='DELETE'&&id){
+    const changed=note
+      ? await db.run('UPDATE notes SET deleted_at=? WHERE id=? AND deleted_at IS NULL',[now(),id])
+      : await db.run(`DELETE FROM ${table} WHERE id=?`,[id]);
+    if(!changed)fail(404,'データがありません');
+    return json(res,{ok:true});
+  }
+  if(m==='POST'&&!id){
+    const data=await fields(db,table,await body(req));
+    const newId=randomUUID();
+    const time=now();
+    const record={id:newId,...data,created_at:time,updated_at:time};
+    const keys=Object.keys(record);
+    await db.run(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(()=>'?').join(',')})`,Object.values(record));
+    return json(res,{id:newId},201);
+  }
+  if(m==='PUT'&&id){
+    const input=await body(req);
+    const data=await fields(db,table,input);
+    const assignments=Object.keys(data).map(key=>key+'=?').join(',');
+    const version=note?integer(input.version,1,2147483646,0):0;
+    const changed=await db.run(`UPDATE ${table} SET ${assignments},updated_at=?${note?',version=version+1':''} WHERE id=?${note?' AND version=? AND deleted_at IS NULL':''}`,[
+      ...Object.values(data),now(),id,...(note?[version]:[]),
+    ]);
+    if(!changed)fail(note?409:404,note?'ノートが変更されています。再読み込みしてください。':'データがありません');
+    return json(res,{ok:true});
+  }
+}

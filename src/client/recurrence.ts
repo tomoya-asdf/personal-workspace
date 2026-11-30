@@ -1,8 +1,10 @@
 // Repetition uses a fixed JST calendar (UTC+09:00); timed durations are preserved.
-export type EventRow=Record<string,any>;
+import type { DisplayEvent } from '../shared/models.js';
+
+type RecurringEvent=Pick<DisplayEvent,'start_at'|'end_at'|'all_day'|'repeat_rule'|'repeat_until'>;
 const DAY=86400000, JST=9*3600000;
-export function occurrences(events:EventRow[],from:Date,to:Date):EventRow[]{
- const result:EventRow[]=[];
+export function occurrences<T extends RecurringEvent>(events:T[],from:Date,to:Date){
+ const result:(T & {occurrence?:true})[]=[];
  for(const e of events){
   if(!e.repeat_rule||e.repeat_rule==='none'){result.push(e);continue;}
   const start=Date.parse(e.start_at),end=Date.parse(e.end_at),duration=end-start,offset=e.all_day?0:JST;
