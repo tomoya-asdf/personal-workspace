@@ -77,3 +77,8 @@
 .task-planning h3 { margin-bottom: 0 }
 .task-predecessors { display: grid; gap: 6px; padding: 8px; max-height: 200px; overflow-y: auto }
 .checklist-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; margin-block-end: 6px }
+.calendar-task { display: inline-flex; align-items: center; max-width: 100%; border: 1px solid var(--line); border-radius: 8px }
+.calendar-task .drag-task { min-width: 0; overflow-wrap: anywhere; border: 0 }
+.calendar-task > .ghost { flex: none }
+#toast.toast-action { padding: 0 }
+#toast.toast-action > button { background: transparent; color: inherit; padding: 12px 18px; white-space: normal; text-align: left }

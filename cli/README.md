@@ -22,6 +22,39 @@ WindowsのMSVC版で `VCRUNTIME140.dll` などが見つからない場合は、[
 
 WindowsではノートへのURLを既定のブラウザーで開きます。CLIとは別に、ブラウザー側のログインが必要です。
 
+## プロジェクト管理
+
+サーバー v0.2.4 以降では、メニューの「プロジェクト」から新規作成・編集・削除、関連タスク・予定・ノート・作業履歴の確認、集中タイマーの開始、週・月単位の工数集計ができます。タスク・予定・ノートの編集画面で所属を設定できます。
+
+```sh
+workspace projects
+workspace projects <id>
+workspace effort week
+workspace effort month --date 2026-12-01
+```
+
+## 社内ネットワークから接続
+
+CLIは `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` と、Windows・macOSの手動プロキシ設定を参照します。OSの信頼済みCAを利用し、追加の社内CAが必要な場合は、ネットワーク管理者が配布したPEMファイルを指定できます。プロキシを明示する場合は、次の環境変数を設定します。
+
+| 環境変数 | 用途 |
+| --- | --- |
+| `WORKSPACE_PROXY_URL` | 承認済みプロキシのURL。例 `http://proxy.example.com:8080`。認証情報は下の変数に設定 |
+| `WORKSPACE_PROXY_USER` / `WORKSPACE_PROXY_PASSWORD` | プロキシのBasic認証。両方と `WORKSPACE_PROXY_URL` が必要 |
+| `WORKSPACE_CA_BUNDLE` | 追加で信頼する社内CAのPEMファイルのパス |
+| `WORKSPACE_HTTP_ORIGIN` | Basic認証を送る接続先のHTTPSルートURL。例 `https://workspace.example.com` |
+| `WORKSPACE_HTTP_USER` / `WORKSPACE_HTTP_PASSWORD` | Workspaceサーバー手前のHTTPSゲートウェイが要求するBasic認証。Workspaceのログインとは別 |
+
+PowerShellの例です。プロキシ認証が必要なら、管理者から指定された認証情報をCLIのプロセス環境に設定します。
+
+```powershell
+$env:WORKSPACE_PROXY_URL = 'http://proxy.example.com:8080'
+$env:WORKSPACE_CA_BUNDLE = 'C:\Certificates\company-ca.pem'
+workspace --url https://workspace.example.com projects
+```
+
+社内CAがOSの信頼済みストアに入っていれば `WORKSPACE_CA_BUNDLE` の指定は不要です。HTTP 407はプロキシ認証、HTTP 401と認証チャレンジは接続先のHTTP認証、ログイン先へのリダイレクトは認証ゲートウェイを確認してください。PAC/WPADやブラウザーの統合認証が必須の場合は、CLIに利用できる接続方式をネットワーク管理者に確認してください。
+
 ## 更新
 
 「アップデートを確認」または `workspace update` で、公開済みの最新版を確認してGitHubの配布ページを開けます。ZIPを展開し、新しいEXEを起動します。接続先と有効なログインセッションはWindowsでは `%LOCALAPPDATA%\PersonalWorkspace` に保存されるため、新しいEXEでも利用できます。

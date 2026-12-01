@@ -1,5 +1,5 @@
-use anyhow::{anyhow, Context, Result};
-use reqwest::{blocking::Client, StatusCode};
+use anyhow::{anyhow, Result};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -12,18 +12,11 @@ struct Release {
 }
 
 pub fn check() -> Result<()> {
-    let response = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(concat!(
-            "personal-workspace-cli/",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .redirect(reqwest::redirect::Policy::none())
+    let request = super::network::client(Duration::from_secs(10))?
         .build()?
         .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .context("GitHub Releases に接続できません")?;
+        .header("Accept", "application/vnd.github+json");
+    let response = super::network::send(request)?;
 
     let current = env!("CARGO_PKG_VERSION");
     let url = if response.status() == StatusCode::NOT_FOUND {

@@ -3,6 +3,41 @@ import { readFileSync } from 'node:fs';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+test('opens the focus timer from the start notification on calendar and tasks', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', { name: 'ログイン', exact: true }).click();
+  await page.locator('.nav-item').filter({ hasText: 'タスク' }).click();
+  await page.getByRole('button', { name: '＋ タスク追加', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const title = '集中通知を確認するタスク';
+  await dialog.getByLabel('タイトル').fill(title);
+  await dialog.getByRole('button', { name: '保存' }).click();
+  await expect(page.locator('.task-row').filter({ hasText: title })).toBeVisible();
+
+  await page.locator('.nav-item').filter({ hasText: 'カレンダー' }).click();
+  await page.getByRole('group', { name: title }).getByRole('button', { name: '集中', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'カレンダー', exact: true })).toBeVisible();
+  const notification = page.getByRole('button', { name: 'タイマーを開始しました。集中タイマーを開く' });
+  await notification.click();
+  await expect(page.locator('h1')).toHaveText('集中タイマー');
+  await expect(page.locator('.timer').getByText(title)).toBeVisible();
+  await expect(notification).toBeHidden();
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeHidden();
+
+  await page.locator('.nav-item').filter({ hasText: 'タスク' }).click();
+  await page.locator('.task-row').filter({ hasText: title }).getByRole('button', { name: '集中', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'タスク', exact: true })).toBeVisible();
+  await expect(notification).toBeVisible();
+  await notification.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('h1')).toBeFocused();
+  await expect(page.locator('.timer').getByText(title)).toBeVisible();
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeHidden();
+});
+
 test('groups records in a project, calculates subtask progress, and shows recurring task history', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');

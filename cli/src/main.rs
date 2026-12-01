@@ -19,8 +19,10 @@ use std::{
 };
 
 mod browser;
+mod network;
 mod notification;
 mod profile;
+mod projects;
 mod ui;
 mod update;
 
@@ -48,6 +50,17 @@ enum Action {
     Tasks,
     Calendar,
     Notes,
+    /// プロジェクト一覧、またはIDで指定したプロジェクトの詳細
+    Projects {
+        id: Option<String>,
+    },
+    /// プロジェクト別の予定工数と実績工数
+    Effort {
+        #[arg(value_enum, default_value_t = projects::Period::Week)]
+        period: projects::Period,
+        #[arg(long)]
+        date: Option<String>,
+    },
     Timer,
     View {
         id: String,
@@ -78,6 +91,7 @@ struct Api {
     base: Url,
     client: Client,
     cookies: Arc<Jar>,
+    origin_auth: Option<network::Credentials>,
     notices: ui::Notices,
 }
 impl Api {
@@ -99,15 +113,15 @@ impl Api {
         }
         base.set_path("/");
         let cookies = Arc::new(Jar::default());
-        let client = Client::builder()
+        let origin_auth = network::Credentials::for_server(&base)?;
+        let client = network::client(Wait::from_secs(20))?
             .cookie_provider(cookies.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Wait::from_secs(20))
             .build()?;
         Ok(Self {
             base,
             client,
             cookies,
+            origin_auth,
             notices: ui::Notices::default(),
         })
     }
@@ -127,30 +141,49 @@ impl Api {
     fn endpoint(&self, path: &str) -> Result<Url> {
         Ok(self.base.join(&format!("api/{path}"))?)
     }
+    fn request(&self, method: Method, url: Url) -> reqwest::blocking::RequestBuilder {
+        let request = self.client.request(method, url).header("X-Workspace", "1");
+        if let Some(auth) = &self.origin_auth {
+            auth.apply(request)
+        } else {
+            request
+        }
+    }
     fn call(&self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
-        let mut req = self
-            .client
-            .request(method, self.endpoint(path)?)
-            .header("X-Workspace", "1");
+        let mut req = self.request(method, self.endpoint(path)?);
         if path == "watch" {
             req = req.timeout(Wait::from_secs(3));
         }
         if let Some(data) = data {
             req = req.json(&data);
         }
-        Self::decode(req.send().context("サーバーに接続できません")?)
+        Self::decode(network::send(req)?)
     }
     fn decode(res: Response) -> Result<Value> {
         let status = res.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            && res
+                .headers()
+                .contains_key(reqwest::header::WWW_AUTHENTICATE)
+        {
+            bail!("接続先のHTTP認証が必要です。Basic認証の場合は WORKSPACE_HTTP_ORIGIN と認証情報を確認してください (HTTP 401)");
+        }
         if !status.is_success() {
             let message = res
                 .json::<Value>()
                 .ok()
                 .and_then(|value| value["error"].as_str().map(clean))
-                .unwrap_or_else(|| "API エラー".into());
+                .unwrap_or_else(|| {
+                    if status == reqwest::StatusCode::FORBIDDEN {
+                        "接続が拒否されました。接続先と社内ネットワークのアクセス許可を確認してください".into()
+                    } else {
+                        "API エラー".into()
+                    }
+                });
             return Err(anyhow!(ApiStatus(status))).context(message);
         }
-        res.json().context("APIの応答がJSONではありません")
+        res.json()
+            .context("APIの応答がJSONではありません。接続先URLと認証ゲートウェイを確認してください")
     }
     fn state(&self) -> Result<Value> {
         self.call(Method::GET, "state", None)
@@ -189,15 +222,11 @@ impl Api {
         }
         let mut url = self.endpoint(&format!("notes/{nid}/attachments"))?;
         url.query_pairs_mut().append_pair("filename", filename);
-        let r = self
-            .client
-            .post(url)
-            .header("X-Workspace", "1")
+        let request = self
+            .request(Method::POST, url)
             .header("Content-Type", "application/octet-stream")
-            .body(data)
-            .send()
-            .context("サーバーに接続できません")?;
-        Self::decode(r)
+            .body(data);
+        Self::decode(network::send(request)?)
     }
 }
 
@@ -423,8 +452,10 @@ fn list_entries(state: &Value, key: &str, format: impl Fn(&Value) -> String) -> 
 }
 fn print_list(state: &Value, key: &str) {
     for r in rows(state, key) {
+        let project =
+            projects::label(state, r).map_or_else(String::new, |name| format!("  {name}"));
         println!(
-            "{}  {}  {}  {}",
+            "{}  {}  {}  {}{project}",
             clean(val(r, "title")),
             clean(val(r, "status")),
             clean(if key == "events" {
@@ -456,9 +487,10 @@ fn task_form(old: &Value, state: &Value) -> Result<Value> {
     )?
     .parse::<u32>()?;
     let category = category(state, val(old, "category"))?;
+    let project = projects::select(state, val(old, "project_id"))?;
     let kiosk = boolean("Kioskに公開", enabled(old, "kiosk"))?;
     Ok(
-        json!({"title":title,"description":description,"status":status,"priority":priority,"due_date":due,"estimate_minutes":estimate,"category":category,"kiosk":kiosk}),
+        json!({"title":title,"description":description,"status":status,"priority":priority,"due_date":due,"estimate_minutes":estimate,"category":category,"project_id":project,"kiosk":kiosk}),
     )
 }
 fn tasks(api: &Api) -> Result<()> {
@@ -470,8 +502,10 @@ fn tasks(api: &Api) -> Result<()> {
                 "done" => "完了",
                 _ => "未着手",
             };
+            let project =
+                projects::label(&s, task).map_or_else(String::new, |name| format!("  {name}"));
             format!(
-                "{status}  {}  {}  {}",
+                "{status}  {}  {}  {}{project}",
                 clean(val(task, "due_date")),
                 clean(val(task, "title")),
                 category_label(task)
@@ -507,7 +541,7 @@ fn tasks(api: &Api) -> Result<()> {
             }
             Some(3) => {
                 if let Some(t) = choose_row("集中対象", rows(&s, "tasks"))? {
-                    start_timer(api, Some(val(t, "id")), "focus")?;
+                    start_timer(api, Some(val(t, "id")), "focus", None)?;
                 }
             }
             Some(4) => {
@@ -589,9 +623,10 @@ fn event_form(old: &Value, state: &Value) -> Result<Value> {
     let description = input("説明（1行）", val(old, "description"))?;
     let task_id = linked_task(state, val(old, "task_id"))?;
     let category = category(state, val(old, "category"))?;
+    let project = projects::select(state, val(old, "project_id"))?;
     let kiosk = boolean("Kioskに公開", enabled(old, "kiosk"))?;
     Ok(
-        json!({"title":title,"all_day":all,"start_at":start_at,"end_at":end_at,"repeat_rule":repeat_rule,"repeat_until":repeat_until,"color":color,"category":category,"description":description,"task_id":task_id,"kiosk":kiosk}),
+        json!({"title":title,"all_day":all,"start_at":start_at,"end_at":end_at,"repeat_rule":repeat_rule,"repeat_until":repeat_until,"color":color,"category":category,"description":description,"task_id":task_id,"project_id":project,"kiosk":kiosk}),
     )
 }
 fn calendar(api: &Api) -> Result<()> {
@@ -720,10 +755,11 @@ fn note_metadata(old: &Value, state: &Value) -> Result<Value> {
     let folder = input("フォルダ", val(old, "folder"))?;
     let tags = input("タグ（カンマ区切り）", val(old, "tags"))?;
     let task_id = linked_task(state, val(old, "task_id"))?;
+    let project = projects::select(state, val(old, "project_id"))?;
     let pinned = boolean("ピン留め", enabled(old, "pinned"))?;
     let kiosk = boolean("Kioskに公開", enabled(old, "kiosk"))?;
     Ok(
-        json!({"title":title,"folder":folder,"tags":tags,"task_id":task_id,"pinned":pinned,"kiosk":kiosk,"content":val(old,"content"),"version":old["version"].as_i64().unwrap_or(1)}),
+        json!({"title":title,"folder":folder,"tags":tags,"task_id":task_id,"project_id":project,"pinned":pinned,"kiosk":kiosk,"content":val(old,"content"),"version":old["version"].as_i64().unwrap_or(1)}),
     )
 }
 fn notes(api: &Api) -> Result<()> {
@@ -840,12 +876,12 @@ fn notes(api: &Api) -> Result<()> {
         }
     }
 }
-fn start_timer(api: &Api, task: Option<&str>, kind: &str) -> Result<()> {
+fn start_timer(api: &Api, task: Option<&str>, kind: &str, project: Option<&str>) -> Result<()> {
     let default = if kind == "focus" { "25" } else { "5" };
     let minutes = input("分", default)?.parse::<u32>()?;
     let t = api.post(
         "timer/start",
-        json!({"minutes":minutes,"task_id":task,"kind":kind}),
+        json!({"minutes":minutes,"task_id":task,"kind":kind,"project_id":project}),
     )?;
     println!("タイマー開始: {}分 ({})", minutes, clean(val(&t, "id")));
     Ok(())
@@ -861,8 +897,11 @@ fn timer(api: &Api) -> Result<()> {
                 ("メニューに戻る", ""),
             ];
             match ui::page("ポモドーロ / 待機中", &items, 0, &[], Some(&api.notices))? {
-                Some(0) => start_timer(api, None, "focus")?,
-                Some(1) => start_timer(api, None, "break")?,
+                Some(0) => {
+                    let project = projects::select(&s, "")?;
+                    start_timer(api, None, "focus", project.as_str())?;
+                }
+                Some(1) => start_timer(api, None, "break", None)?,
                 _ => return Ok(()),
             }
         } else {
@@ -874,8 +913,10 @@ fn timer(api: &Api) -> Result<()> {
                 "集中"
             };
             let title = clean(val(t, "task_title"));
+            let project =
+                projects::label(&s, t).map_or_else(String::new, |name| format!("  {name}"));
             let detail = format!(
-                "ポモドーロ / {kind} / {} / {remaining_minutes:02}:{remaining_seconds:02}  {title}",
+                "ポモドーロ / {kind} / {} / {remaining_minutes:02}:{remaining_seconds:02}  {title}{project}",
                 if paused { "一時停止" } else { "実行中" },
                 remaining_minutes = remaining / 60,
                 remaining_seconds = remaining % 60
@@ -949,6 +990,7 @@ fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
         ("Kiosk 端末", "端末一覧と登録コード"),
         ("接続先を変更", "別のサーバーでログイン"),
         ("アップデートを確認", "GitHub Releases"),
+        ("プロジェクト", "関連データと工数レポート"),
         ("ログアウト", "この接続先のログイン保持を解除"),
         ("終了", "ウィンドウを閉じる"),
     ];
@@ -994,7 +1036,8 @@ fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
                 pick("更新確認", &["メニューに戻る"])?;
                 Ok(())
             })(),
-            8 => return Ok(MenuExit::SignOut),
+            8 => projects::menu(api),
+            9 => return Ok(MenuExit::SignOut),
             _ => return Ok(MenuExit::Close),
         };
         if let Err(e) = result {
@@ -1105,6 +1148,8 @@ fn main() -> Result<()> {
             print_list(&api.state()?, "notes");
             Ok(())
         }
+        Action::Projects { ref id } => projects::print(&api.state()?, id.as_deref()),
+        Action::Effort { period, ref date } => projects::print_effort(api, period, date.as_deref()),
         Action::Edit { ref id } | Action::View { ref id } => {
             let state = api.state()?;
             let n = rows(&state, "notes")
