@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "pg": "8.16.3",
-    "@toast-ui/editor": "3.2.2",
+    "@toast-ui/editor": "3.2.3",
     "markdown-it": "^14.1.0",
     "katex": "^0.18.2",
     "mermaid": "^11.12.0",
