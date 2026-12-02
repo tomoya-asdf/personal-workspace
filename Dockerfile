@@ -5,7 +5,8 @@ RUN npm ci --no-audit --no-fund
 COPY src ./src
 COPY vendor ./vendor
 COPY scripts/build-vendor.mjs scripts/npm-notices.mjs ./scripts/
-COPY public/index.html public/style.css public/manifest.webmanifest public/icon.svg ./public/
+COPY public/index.html public/style.css public/manifest.webmanifest public/icon.svg public/sw.js public/offline.html ./public/
+COPY public/icons ./public/icons
 COPY LICENSE ./
 COPY licenses/toast-ui-editor-3.2.2.txt ./licenses/
 RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune --omit=dev --no-audit --no-fund

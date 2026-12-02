@@ -1,7 +1,175 @@
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { createECDH, randomBytes } from 'node:crypto';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
+test('uses one timer screen for Pomodoro and single sessions', async ({ page }) => {
+  await page.goto('/?view=focus');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', {name:'ログイン',exact:true}).click();
+  await expect(page.locator('h1')).toHaveText('集中タイマー');
+  await expect(page.getByLabel('モード')).toHaveValue('pomodoro');
+  await page.getByRole('button', {name:'ポモドーロを開始'}).click();
+  await expect(page.locator('.timer-ring')).toContainText('1/4');
+  await page.getByRole('button', {name:'一時停止',exact:true}).click();
+  await expect(page.getByRole('button', {name:'再開',exact:true})).toBeVisible();
+  await page.getByRole('button', {name:'途中終了',exact:true}).click();
+  await page.getByLabel('モード').selectOption('single-break');
+  await expect(page.getByLabel('短休憩（分）')).toBeHidden();
+  await expect(page.locator('#custom-timer [name=minutes]')).toHaveValue('5');
+  await page.getByRole('button', {name:'開始',exact:true}).click();
+  await expect(page.getByRole('heading', {name:'単発タイマー'})).toBeVisible();
+  await expect(page.locator('.timer-ring')).toContainText('休憩');
+  await page.getByRole('button', {name:'途中終了',exact:true}).click();
+  await expect(page.getByRole('button', {name:'途中終了',exact:true})).toBeHidden();
+});
+
+test('persists Pomodoro preferences and shows skip and reset without counting a focus round', async ({page}) => {
+  await page.goto('/?view=settings');
+  await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  await page.getByLabel('長休憩（分）').fill('20');
+  await page.getByLabel('休憩を自動開始').uncheck();
+  await page.getByRole('button',{name:'タイマー設定を保存'}).click();
+  await expect(page.locator('#toast')).toContainText('ポモドーロ設定を保存しました');
+  await page.reload();
+  await expect(page.getByLabel('長休憩（分）')).toHaveValue('20');
+  await expect(page.getByLabel('休憩を自動開始')).not.toBeChecked();
+  await page.locator('.nav [data-id=focus]').click();
+  await page.getByRole('button',{name:'ポモドーロを開始'}).click();
+  const timer=page.locator('.timer');
+  await expect(timer.getByRole('progressbar')).toBeVisible();
+  await timer.getByRole('button',{name:'スキップ'}).click();
+  await expect(timer.locator('.timer-ring')).toContainText('短休憩');
+  await expect(timer).toContainText('集中完了 0/4');
+  await expect(timer.getByRole('button',{name:'開始',exact:true})).toBeVisible();
+  await timer.getByRole('button',{name:'スキップ'}).click();
+  await expect(timer.locator('.timer-ring')).toContainText('集中');
+  await timer.getByRole('button',{name:'開始',exact:true}).click();
+  await expect(timer.getByRole('button',{name:'一時停止',exact:true})).toBeVisible();
+  await timer.getByRole('button',{name:'リセット'}).click();
+  await expect(timer.locator('#timer-value')).toHaveText('25:00');
+  await expect(timer.getByRole('button',{name:'開始',exact:true})).toBeVisible();
+  await timer.getByRole('button',{name:'途中終了'}).click();
+  await expect(timer.getByRole('button',{name:'途中終了'})).toBeHidden();
+  await page.locator('.nav [data-id=settings]').click();
+  await page.getByLabel('長休憩（分）').fill('15');
+  await page.getByLabel('休憩を自動開始').check();
+  await page.getByRole('button',{name:'タイマー設定を保存'}).click();
+  await expect(page.locator('#toast')).toContainText('ポモドーロ設定を保存しました');
+});
+
+test('PWA serves a public offline page and keeps authenticated responses uncached', async ({page,context}) => {
+  await page.goto('/');
+  const manifest=await (await page.request.get('/manifest.webmanifest')).json();
+  expect(manifest.display).toBe('standalone');
+  for(const icon of manifest.icons){
+    const response=await page.request.get(icon.src);
+    expect(response.headers()['content-type']).toBe('image/png');
+    expect((await response.body()).readUInt32BE(16)).toBe(parseInt(icon.sizes,10));
+  }
+  await page.evaluate(()=>navigator.serviceWorker.ready.then(()=>true));
+  await expect.poll(()=>page.evaluate(()=>Boolean(navigator.serviceWorker.controller))).toBe(true);
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', {name:'ログイン',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+  const cached=await page.evaluate(async()=>{
+    const paths=[];
+    for(const key of await caches.keys())for(const request of await (await caches.open(key)).keys())paths.push(new URL(request.url).pathname);
+    return paths.sort();
+  });
+  expect(cached).toEqual(['/icons/workspace-192.png','/offline.html']);
+  await context.setOffline(true);
+  try{
+    await page.goto('/?view=focus');
+    await expect(page.getByRole('heading',{name:'オフラインです'})).toBeVisible();
+    expect(await page.evaluate(()=>fetch('/api/state').then(()=>true,()=>false))).toBe(false);
+  }finally{await context.setOffline(false);}
+  await page.getByRole('link',{name:'再試行'}).click();
+  await expect(page.getByRole('heading',{name:'集中タイマー',exact:true})).toBeVisible();
+});
+
+test('the service worker displays a push and routes its click to the timer', async ({page,context}) => {
+  await page.goto('/');
+  await page.evaluate(()=>navigator.serviceWorker.ready.then(()=>true));
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', {name:'ログイン',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+  await expect.poll(()=>page.evaluate(()=>Boolean(navigator.serviceWorker.controller))).toBe(true);
+  const worker=context.serviceWorkers()[0];
+  const notification=await worker.evaluate(async()=>{
+    let displayed;
+    const original=self.registration.showNotification;
+    self.registration.showNotification=async(title,options)=>{displayed={title,...options};};
+    try{
+      const event=Object.assign(new Event('push'),{
+        data:{json:()=>({body:'集中時間が終了しました',tag:'0123456789abcdef0123456789abcdef',target:'/?view=focus'})},
+        waitUntil:()=>{},
+      });
+      self.dispatchEvent(event);
+      return displayed;
+    }finally{self.registration.showNotification=original;}
+  });
+  expect(notification).toMatchObject({title:'Personal Workspace',body:'集中時間が終了しました',data:{target:'/?view=focus'}});
+  const closed=await worker.evaluate(async data=>{
+    const matchAll=self.clients.matchAll.bind(self.clients);
+    const windows=await matchAll({type:'window'});
+    // Replace focus for a synthetic click. The actual WindowClient still delivers postMessage.
+    self.clients.matchAll=async()=>windows.map(window=>({url:window.url,focus:async()=>window}));
+    let completion;
+    let closed=false;
+    try{
+      const event=Object.assign(new Event('notificationclick'),{
+        notification:{data,close(){closed=true;}},
+        waitUntil:promise=>{completion=promise;},
+      });
+      self.dispatchEvent(event);
+      await completion;
+      return closed;
+    }finally{self.clients.matchAll=matchAll;}
+  },notification.data);
+  expect(closed).toBe(true);
+  await expect(page.getByRole('heading',{name:'集中タイマー',exact:true})).toBeVisible();
+  await expect(page).toHaveURL('/?view=focus');
+});
+
+test('registers and manages a push device in settings', async ({page,context}) => {
+  const endpoint='https://fcm.googleapis.com/fcm/send/playwright';
+  const keys={p256dh:createECDH('prime256v1').generateKeys().toString('base64url'),auth:randomBytes(16).toString('base64url')};
+  await page.addInitScript(({endpoint,keys})=>{
+    let local=null;
+    Object.defineProperty(Notification,'permission',{get:()=> 'granted'});
+    PushManager.prototype.getSubscription=async()=>local;
+    PushManager.prototype.subscribe=async options=>{
+      local={endpoint,options,toJSON:()=>({endpoint,keys}),unsubscribe:async()=>{local=null;return true;}};
+      return local;
+    };
+  },{endpoint,keys});
+  await page.goto('/?view=settings');
+  await page.evaluate(()=>navigator.serviceWorker.ready.then(()=>true));
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button', {name:'ログイン',exact:true}).click();
+  const name=page.getByLabel('この端末の名前');
+  await name.fill('テスト端末');
+  await page.evaluate(()=>window.dispatchEvent(Object.assign(new Event('beforeinstallprompt',{cancelable:true}),{prompt:async()=>{}})));
+  await expect(name).toHaveValue('テスト端末');
+  await page.getByRole('button',{name:'この端末を登録'}).click();
+  await expect(page.locator('#toast')).toContainText('この端末に通知を登録しました');
+  const device=page.locator('.push-device').filter({hasText:'テスト端末'});
+  await expect(device.getByRole('heading')).toContainText('このブラウザ');
+  const request=context.waitForEvent('request',{predicate:request=>/\/notifications\/devices\/[^/]+\/test$/.test(request.url())});
+  await page.route('**/api/notifications/devices/*/test',route=>route.fulfill({status:202,json:{queued:true}}));
+  await device.getByRole('button',{name:'テスト通知'}).click();
+  expect((await request).method()).toBe('POST');
+  await expect(page.locator('#toast')).toContainText('送信キュー');
+  await device.getByLabel('この端末の通知').uncheck();
+  await device.getByRole('button',{name:'保存'}).click();
+  await expect(device.getByRole('button',{name:'テスト通知'})).toBeHidden();
+  page.once('dialog',dialog=>dialog.accept());
+  await device.getByRole('button',{name:'登録を削除'}).click();
+  await expect(device).toHaveCount(0);
+});
 
 test('opens the focus timer from the start notification on calendar and tasks', async ({ page }) => {
   await page.goto('/');
@@ -23,8 +191,8 @@ test('opens the focus timer from the start notification on calendar and tasks', 
   await expect(page.locator('h1')).toHaveText('集中タイマー');
   await expect(page.locator('.timer').getByText(title)).toBeVisible();
   await expect(notification).toBeHidden();
-  await page.getByRole('button', { name: '停止', exact: true }).click();
-  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeHidden();
+  await page.getByRole('button', { name: '途中終了', exact: true }).click();
+  await expect(page.getByRole('button', { name: '途中終了', exact: true })).toBeHidden();
 
   await page.locator('.nav-item').filter({ hasText: 'タスク' }).click();
   await page.locator('.task-row').filter({ hasText: title }).getByRole('button', { name: '集中', exact: true }).click();
@@ -34,8 +202,8 @@ test('opens the focus timer from the start notification on calendar and tasks', 
   await page.keyboard.press('Enter');
   await expect(page.locator('h1')).toBeFocused();
   await expect(page.locator('.timer').getByText(title)).toBeVisible();
-  await page.getByRole('button', { name: '停止', exact: true }).click();
-  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeHidden();
+  await page.getByRole('button', { name: '途中終了', exact: true }).click();
+  await expect(page.getByRole('button', { name: '途中終了', exact: true })).toBeHidden();
 });
 
 test('groups records in a project, calculates subtask progress, and shows recurring task history', async ({ page }) => {

@@ -6,13 +6,14 @@ import { fail, HttpError, json } from './server/http.ts';
 import { devices, kiosk } from './server/devices.ts';
 import { effort } from './server/effort.ts';
 import { notes } from './server/notes.ts';
+import { dispatchNotifications, loadPushConfig, notificationRoutes } from './server/notifications.ts';
 import { projects } from './server/projects.ts';
 import { records } from './server/records.ts';
 import { auth, isAdmin, logout } from './server/security.ts';
 import { stateRoutes } from './server/state.ts';
 import { staticPage } from './server/static.ts';
 import { startTaskSeries, taskSeries } from './server/task-series.ts';
-import { timer } from './server/timer.ts';
+import { advanceTimer, timer } from './server/timer.ts';
 import { version } from './version.ts';
 
 const password=process.env.APP_PASSWORD??'';
@@ -20,11 +21,29 @@ if(password.trim().length<8||password==='change-me-local') {
   throw new Error('Set a unique APP_PASSWORD (8+ characters).');
 }
 
+const push=loadPushConfig();
 const db=await openDb();
 await migrate(db);
+await db.transaction(tx=>advanceTimer(tx));
 const stopBackups=startBackups(db);
 const stopTaskSeries=startTaskSeries(db);
-const authenticatedRoutes=[stateRoutes,notes,records,timer,devices,projects,taskSeries,effort];
+const stopTimer=runPeriodically('Timer',1000,()=>db.transaction(tx=>advanceTimer(tx)));
+const stopPush=push?runPeriodically('Web Push',2000,()=>dispatchNotifications(db,push)):undefined;
+const authenticatedRoutes=[stateRoutes,notes,records,timer,devices,projects,taskSeries,effort,notificationRoutes];
+
+function runPeriodically(label:string,interval:number,work:()=>Promise<unknown>) {
+  let pending:Promise<unknown>|undefined;
+  const run=()=>{
+    if(pending)return;
+    pending=work().catch((error:unknown)=>{
+      console.error(label+' worker failed:',error instanceof Error?error.name:'Unknown error');
+    }).finally(()=>{pending=undefined;});
+  };
+  run();
+  const schedule=setInterval(run,interval);
+  schedule.unref();
+  return async()=>{clearInterval(schedule);await pending;};
+}
 
 const server=createServer(async(req,res)=>{
   res.setHeader('X-Content-Type-Options','nosniff');
@@ -46,7 +65,7 @@ const server=createServer(async(req,res)=>{
     if(!await isAdmin(context,password))fail(401,'ログインしてください');
     if(await logout(context,password))return;
     for(const route of authenticatedRoutes){
-      if((await route(context))!==undefined)return;
+      if((await route(context,push))!==undefined)return;
     }
     fail(404,'Not found');
   }catch(error){
@@ -64,6 +83,6 @@ let stopping=false;
 for(const signal of ['SIGTERM','SIGINT'] as const)process.on(signal,()=>{
   if(stopping)return;
   stopping=true;
-  const servicesStopped=Promise.all([stopBackups(),stopTaskSeries()]);
+  const servicesStopped=Promise.all([stopBackups(),stopTaskSeries(),stopTimer(),stopPush?.()]);
   server.close(()=>{void servicesStopped.then(()=>db.close()).finally(()=>process.exit(0));});
 });

@@ -8,7 +8,8 @@ import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createECDH, randomBytes, randomUUID } from 'node:crypto';
+import { generateVapidKeys } from './generate-vapid.mjs';
 import { openDb } from '../src/db.ts';
 import { version } from '../src/version.ts';
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -136,7 +137,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');
@@ -256,6 +257,123 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     assert.equal(planning.tasks.find(task=>task.id===parentId).project_id,null);
     assert.equal(planning.notes.find(record=>record.id===projectNote).project_id,null);
     assert.equal(planning.events.find(record=>record.id===projectEvent).project_id,null);
+    const pushKeys=generateVapidKeys();
+    await stop();
+    await start({VAPID_SUBJECT:'mailto:fixture@example.com',VAPID_PUBLIC_KEY:pushKeys.publicKey,VAPID_PRIVATE_KEY:pushKeys.privateKey});
+    await req('/notifications','GET',undefined,'',401);
+    await req('/notifications','GET',undefined,kiosk,401);
+    const secondAdmin=(await req('/login','POST',{password:'test-secret'},'')).c;
+    const subscribe={name:'通知端末',public_key:pushKeys.publicKey,subscription:{
+      endpoint:'https://fcm.googleapis.com/fcm/send/fixture',
+      keys:{p256dh:createECDH('prime256v1').generateKeys().toString('base64url'),auth:randomBytes(16).toString('base64url')},
+    }};
+    await req('/notifications/devices','POST',{...subscribe,subscription:{...subscribe.subscription,endpoint:'https://fcm.googleapis.com.example.com/fcm/send/fixture'}},admin,400);
+    const pushDevice=(await req('/notifications/devices','POST',subscribe)).j;
+    const otherPushDevice=(await req('/notifications/devices','POST',{...subscribe,name:'別端末',subscription:{...subscribe.subscription,endpoint:subscribe.subscription.endpoint+'-2'}})).j;
+    assert.deepEqual((await req('/notifications/devices','POST',subscribe)).j,pushDevice);
+    await req('/notifications/devices/'+pushDevice.id,'PUT',{preferences:{'break-ended':false}});
+    await req('/notifications/devices/'+otherPushDevice.id,'PUT',{enabled:false});
+    await req('/notifications','PUT',{preferences:{'focus-ended':false}});
+    const settings=(await req('/notifications','GET',undefined,secondAdmin)).j;
+    assert.equal(settings.public_key,pushKeys.publicKey);
+    assert.equal(settings.preferences['focus-ended'],false);
+    assert.equal(settings.devices.find(item=>item.id===pushDevice.id).preferences['break-ended'],false);
+    assert.equal(settings.devices.find(item=>item.id===otherPushDevice.id).enabled,false);
+    assert.doesNotMatch(JSON.stringify(settings),/fcm\.googleapis\.com|privateKey|p256dh/);
+    await req('/notifications/devices/'+otherPushDevice.id+'/test','POST',{},admin,409);
+    await req('/logout','POST',{push_endpoint:subscribe.subscription.endpoint},secondAdmin);
+    assert.deepEqual((await req('/notifications')).j.devices.map(item=>item.id),[otherPushDevice.id]);
+    await req('/notifications/devices/'+otherPushDevice.id,'DELETE');
+
+    const defaults={focus_minutes:25,short_break_minutes:5,long_break_minutes:15,auto_start_break:true,auto_start_focus:false};
+    assert.deepEqual((await req('/timer/preferences')).j,defaults);
+    await req('/timer/preferences','GET',undefined,kiosk,401);
+    await req('/timer/preferences','PUT',{auto_start_focus:'false'},admin,400);
+    const prefs={...defaults,focus_minutes:1,short_break_minutes:1,long_break_minutes:2};
+    assert.deepEqual((await req('/timer/preferences','PUT',prefs)).j,prefs);
+    const timerProject=(await req('/projects','POST',{name:'タイマー工数検証'},admin,201)).j.id;
+    const planBody={mode:'pomodoro',rounds:2,task_id:childId,project_id:timerProject};
+    await req('/timer/start','POST',{...planBody,rounds:1},admin,400);
+    const headers={'X-Workspace':'1','Content-Type':'application/json',cookie:admin};
+    const concurrent=await Promise.all([0,1].map(()=>fetchFixture(base+'/api/timer/start',{method:'POST',headers,body:JSON.stringify(planBody)})));
+    assert.deepEqual(concurrent.map(result=>result.status).sort(),[200,409]);
+    const first=await concurrent.find(result=>result.ok).json();
+    assert.deepEqual([first.kind,first.cycle_round,first.cycle_rounds,first.revision],['focus',1,2,0]);
+    assert.deepEqual([first.phase,first.next_phase,first.remaining_seconds,first.completed_focus_rounds,first.project_id],['focus','short-break',60,0,timerProject]);
+    const action={id:first.id,revision:first.revision};
+    const paused=(await req('/timer/action','POST',{...action,action:'pause'})).j;
+    assert.equal(paused.status,'paused');
+    await req('/timer/action','POST',{...action,action:'stop'},admin,409);
+    const resumed=(await req('/timer/action','POST',{...action,revision:paused.revision,action:'resume'})).j;
+    assert.equal(resumed.status,'running');
+    const forceDeadline=async (id,secondsAgo)=>{
+      const fixture=await openDb();
+      try{await fixture.run('UPDATE timer_sessions SET segment_started_at=? WHERE id=?',[new Date(Date.now()-secondsAgo*1000).toISOString(),id]);}
+      finally{await fixture.close();}
+    };
+    await forceDeadline(first.id,61);
+    // Read the DB directly to show that the background worker advances without an API request.
+    const observer=await openDb();
+    try{
+      let phase;
+      for(let attempt=0;attempt<40;attempt++){
+        [phase]=await observer.all('SELECT kind FROM timer_sessions WHERE active_slot=1');
+        if(phase?.kind==='break')break;
+        await delay(100);
+      }
+      assert.equal(phase?.kind,'break');
+    }finally{await observer.close();}
+    const rest=(await req('/watch')).j.timer;
+    assert.equal(rest.cycle_id,first.cycle_id);
+    assert.deepEqual([rest.phase,rest.next_phase,rest.completed_focus_rounds,rest.prior_focus_seconds],['short-break','focus',1,60]);
+    await req('/timer/action','POST',{...action,revision:resumed.revision,action:'stop'},admin,409);
+    await stop();
+    await forceDeadline(rest.id,125);
+    await start();
+    assert.deepEqual((await req('/timer/preferences')).j,prefs);
+    const waiting=(await req('/state')).j.timer;
+    assert.deepEqual([waiting.phase,waiting.awaiting_start,waiting.remaining_seconds,waiting.next_phase],['focus',1,60,'long-break']);
+    const last=(await req('/timer/action','POST',{id:waiting.id,revision:waiting.revision,action:'start'})).j;
+    await forceDeadline(last.id,61);
+    const long=(await req('/state')).j.timer;
+    assert.deepEqual([long.phase,long.next_phase,long.awaiting_start,long.duration_seconds,long.completed_focus_rounds,long.prior_focus_seconds],
+      ['long-break',null,0,120,2,120]);
+    await forceDeadline(long.id,121);
+    const recovered=(await req('/state')).j;
+    assert.equal(recovered.timer,null);
+    const phases=recovered.history.filter(row=>row.cycle_id===first.cycle_id)
+      .sort((a,b)=>a.cycle_round-b.cycle_round||b.kind.localeCompare(a.kind));
+    assert.deepEqual(phases.map(row=>[row.kind,row.cycle_round,row.elapsed_seconds]),[['focus',1,60],['break',1,60],['focus',2,60],['break',2,120]]);
+    assert.ok(phases[2].started_at>phases[1].ended_at);
+    const cycles=(await req('/export')).j.timer_cycles;
+    assert.equal(cycles.find(cycle=>cycle.id===first.cycle_id).status,'completed');
+    await req('/timer/preferences','PUT',{auto_start_break:false,auto_start_focus:true});
+    const partial=(await req('/timer/start','POST',planBody)).j;
+    const pose=async (timer,action)=>(await req('/timer/action','POST',{id:timer.id,revision:timer.revision,action})).j;
+    await forceDeadline(partial.id,20);
+    const held=await pose(partial,'pause');
+    assert.ok(held.elapsed_seconds>=20&&held.elapsed_seconds<25);
+    const skipped=await pose(held,'skip');
+    assert.deepEqual([skipped.phase,skipped.awaiting_start,skipped.completed_focus_rounds,skipped.prior_focus_seconds],['short-break',1,0,held.elapsed_seconds]);
+    const retryFocus=await pose(skipped,'skip');
+    assert.deepEqual([retryFocus.phase,retryFocus.awaiting_start,retryFocus.cycle_round,retryFocus.completed_focus_rounds],['focus',0,1,0]);
+    await forceDeadline(retryFocus.id,10);
+    const reset=await pose(retryFocus,'reset');
+    assert.notEqual(reset.id,retryFocus.id);
+    assert.deepEqual([reset.phase,reset.awaiting_start,reset.remaining_seconds,reset.completed_focus_rounds],['focus',1,60,0]);
+    await req('/timer/action','POST',{id:retryFocus.id,revision:retryFocus.revision,action:'reset'},admin,409);
+    const restarted=await pose(reset,'start');
+    await forceDeadline(restarted.id,5);
+    const stopped=await pose(restarted,'stop');
+    assert.equal(stopped,null);
+    assert.equal((await req('/export')).j.timer_cycles.find(cycle=>cycle.id===partial.cycle_id).status,'stopped');
+    const attempts=(await req('/state')).j.history.filter(row=>row.cycle_id===partial.cycle_id&&row.kind==='focus');
+    assert.equal(attempts.length,3);
+    assert.ok(attempts.every(row=>row.status==='stopped'));
+    assert.equal(attempts.find(row=>row.finish_reason==='skip').elapsed_seconds,held.elapsed_seconds);
+    const worked=attempts.reduce((sum,row)=>sum+row.elapsed_seconds,0);
+    const effort=(await req('/effort')).j.rows.find(row=>row.project_id===timerProject);
+    assert.equal(effort.actual_seconds,120+worked);
     await req('/logout','POST',{});
     await req('/state','GET',undefined,admin,401);
     admin=(await req('/login','POST',{password:'test-secret'},'')).c;

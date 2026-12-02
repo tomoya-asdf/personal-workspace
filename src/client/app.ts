@@ -1,6 +1,6 @@
 import { occurrences } from './recurrence.js';
 import { loadVendor, vendor, type RichEditor } from './enhancements.js';
-import type { Attachment, Device, DisplayEvent, DisplayTask, EffortReport, KioskState, NoteRevision, Task, TrashedNote, UploadedAttachment, WorkspaceState } from '../shared/models.js';
+import type { Attachment, Device, DisplayEvent, DisplayTask, EffortReport, KioskState, NoteRevision, Task, TimerPhase, TrashedNote, UploadedAttachment, WorkspaceState } from '../shared/models.js';
 import { api, ApiError, errorMessage, upload } from './api.js';
 import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
 import { download, exportIcs } from './export.js';
@@ -8,8 +8,10 @@ import { markdown } from './notes/markdown.js';
 import { folderPath, inFolder, renderNotes, renderTrash } from './notes/view.js';
 import { projectForm, projectPicker, renderProjects } from './project-view.js';
 import { checklistRow, seriesForm, seriesHistory, seriesPanel, taskPlanningFields, taskPlanningInput } from './task-planning.js';
+import { clearNotifications, initializePwa, loadNotifications, logoutPush, renderNotifications } from './pwa.js';
 
-const emptyState=():WorkspaceState=>({projects:[],task_series:[],tasks:[],events:[],notes:[],timer:null,history:[],server_now:''});
+const emptyState=():WorkspaceState=>({projects:[],task_series:[],tasks:[],events:[],notes:[],timer:null,history:[],server_now:'',recorded_focus_seconds:0,
+  timer_preferences:{focus_minutes:25,short_break_minutes:5,long_break_minutes:15,auto_start_break:true,auto_start_focus:false}});
 const todayInTokyo=()=>new Date(Date.now()+9*3600000).toISOString().slice(0,10);
 let selectedProject='';
 let effortPeriod:'week'|'month'='week';
@@ -19,6 +21,10 @@ let effortRequest=0;
 const app=document.querySelector<HTMLDivElement>('#app')!, dialog=document.querySelector<HTMLDialogElement>('#editor')!, toast=document.querySelector<HTMLDivElement>('#toast')!;
 const kioskMode=location.pathname==='/kiosk';
 const linkedNote=kioskMode?'':new URLSearchParams(location.search).get('note')||'';
+function linkedView(path:string) {
+  const view=new URL(path,location.origin).searchParams.get('view');
+  return view==='focus'||view==='settings'?view:'home';
+}
 type CategoryFilter = {value:string}|null;
 type CategoryView = 'home'|'calendar'|'tasks'|'focus'|'kiosk';
 const categoryFilters: Record<CategoryView,CategoryFilter>={home:null,calendar:null,tasks:null,focus:null,kiosk:null};
@@ -27,7 +33,11 @@ let noteFolder:string|null=null;
 let pendingNote=linkedNote;
 let missingNote=false;
 let rich:RichEditor|undefined;let dragging=false;let boardMode=false;let calendarTrayOpen=true;
-let state=emptyState(), view=linkedNote?'notes':'home', selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId='', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
+let state=emptyState(), view:string=linkedNote?'notes':linkedView(location.href), selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId='', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
+let timerSyncAt=0, syncFailed=false;
+const defaultTimerDraft=()=>({mode:'pomodoro',minutes:'',break_minutes:'',project_id:'',task_id:''});
+const phases:Record<TimerPhase,string>={'focus':'集中','short-break':'短休憩','long-break':'長休憩','single-break':'休憩'};
+let timerDraft=defaultTimerDraft();
 const statusNames:Record<string,string>={todo:'未着手',doing:'進行中',done:'完了'};
 const priorityNames:Record<string,string>={low:'低',normal:'普通',high:'高'};
 const names:Record<string,string>={home:'ホーム',projects:'プロジェクト',calendar:'カレンダー',tasks:'タスク',notes:'ノート',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
@@ -59,6 +69,9 @@ let trashedNotes:TrashedNote[]|null=null;
 let trashRequest=0;
 let version='';
 function logoutView(){
+  requestSeq++;
+  clearNotifications();
+  timerDraft=defaultTimerDraft();
   authenticated=false;kioskState=null;closeTrash();state=emptyState();report=null;selectedProject='';effortRequest++;
   app.innerHTML=`<main class="login"><div class="login-card">
     <header class="login-header"><img class="login-mark" src="/icon.svg" alt="" width="48" height="48"><div>
@@ -80,22 +93,26 @@ async function refresh(render=true){
       kioskState=next;
       authenticated=true;
       lastSync=Date.now();
+      syncFailed=false;
       renderApp();
       return;
     }
     const next=await api<WorkspaceState>('/state');
     if(seq!==requestSeq)return;
-    const changed=!render&&(!authenticated||day(new Date(state.server_now))!==day(new Date(next.server_now))
-      ||JSON.stringify([state.tasks,state.events,state.notes,state.history,state.projects,state.task_series,state.timer?.id,state.timer?.status])
-      !==JSON.stringify([next.tasks,next.events,next.notes,next.history,next.projects,next.task_series,next.timer?.id,next.timer?.status]));
+    const firstLogin=!authenticated;
+    const changed=!render&&(firstLogin||day(new Date(state.server_now))!==day(new Date(next.server_now))
+      ||JSON.stringify([state.tasks,state.events,state.notes,state.history,state.projects,state.task_series,state.timer_preferences,state.timer?.id,state.timer?.revision])
+      !==JSON.stringify([next.tasks,next.events,next.notes,next.history,next.projects,next.task_series,next.timer_preferences,next.timer?.id,next.timer?.revision]));
     state=next;
     authenticated=true;
     openLinkedNote();
     timerOffset=Date.parse(next.server_now)-Date.now();
     lastSync=Date.now();
-    if(!dialog.open&&(render||changed)){
+    syncFailed=false;
+    if(!dialog.open&&(render||(changed&&(view!=='settings'||firstLogin)))){
       renderApp();
       if(view==='projects')await loadEffort();
+      if(view==='settings'&&firstLogin)await loadNotifications();
     }
   }catch(e){
     if(seq!==requestSeq)return;
@@ -103,9 +120,10 @@ async function refresh(render=true){
       if(dialog.open)dialog.close();
       logoutView();
     }else{
-      flash(errorMessage(e),true);
+      if(render||!syncFailed)flash(errorMessage(e),true);
+      syncFailed=true;
       if(!authenticated)logoutView();
-      if(kioskMode)updateClock();
+      updateClock();
     }
   }
 }
@@ -131,7 +149,7 @@ async function loadEffort(){
   if(!dialog.open)renderApp();
 }
 
-function renderApp(){if(!authenticated)return;if(kioskMode){renderKiosk();void vendor?.enhance(app);return;}const pages:Record<string,()=>string>={home:home,projects:()=>renderProjects(state,selectedProject,report,effortPeriod,effortDate),calendar:calendar,tasks:tasks,notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders}),focus:focus,kiosk:devicePage,settings:settings};app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k=>`<button class="nav-item ${view===k?'selected':''}" ${view===k?'aria-current="page"':''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`;updateClock();void vendor?.enhance(app);}
+function renderApp(){if(!authenticated)return;if(kioskMode){renderKiosk();void vendor?.enhance(app);return;}const pages:Record<string,()=>string>={home:home,projects:()=>renderProjects(state,selectedProject,report,effortPeriod,effortDate),calendar:calendar,tasks:tasks,notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders}),focus:focus,kiosk:devicePage,settings:settings};app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k=>`<button class="nav-item ${view===k?'selected':''}" ${view===k?'aria-current="page"':''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`;updateClock();if(view==='settings')renderNotifications();void vendor?.enhance(app);}
 function categoryOptions(records:{category:string}[]){
   return [...new Set(records.map(r=>String(r.category??'')).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ja'));
 }
@@ -186,33 +204,100 @@ function openLinkedNote(){
     flash('ノートが見つかりません',true);
   }
 }
-function timerCard(){const t=state.timer;return `<div class="panel-head"><h2>集中タイマー</h2>${t?`<span class="pill">${t.status==='paused'?'一時停止':'実行中'}</span>`:'<span class="pill">待機中</span>'}</div><div class="timer"><div class="timer-ring"><span class="timer-value" id="timer-value">${t?fmt(t.remaining_seconds):'25:00'}</span><small>${t?.kind==='break'?'休憩':'FOCUS TIME'}</small></div><strong>${esc(t?.task_title||(t?.kind==='break'?'休憩':'タスクを選択'))}</strong><div class="row centered">${t?button(t.status==='paused'?'再開':'一時停止','timer-action',t.status==='paused'?'resume':'pause','primary')+button('停止','timer-action','stop'):button('▶ 25分集中','start-free','','primary')+button('5分休憩','start-break')}</div></div>`;}
+function timerCard(){
+  const timer=state.timer;
+  const project=state.projects.find(project=>project.id===timer?.project_id);
+  const action=timer?.awaiting_start?'start':timer?.status==='paused'?'resume':'pause';
+  return `<div class="panel-head"><h2>${timer&&!timer.cycle_id?'単発タイマー':'ポモドーロタイマー'}</h2>
+    <span class="pill">${timer?.awaiting_start?'開始待ち':timer?.status==='paused'?'一時停止':timer?'実行中':'待機中'}</span></div>
+    <div class="timer"><div class="timer-ring"><span class="timer-value" id="timer-value">${fmt(timer?.remaining_seconds??state.timer_preferences.focus_minutes*60)}</span>
+    <small>${timer?phases[timer.phase]:'集中'}${timer?.cycle_rounds?` ・ ${timer.cycle_round}/${timer.cycle_rounds}`:''}</small></div>
+    ${timer?`<div class="timer-detail">
+      <progress id="phase-progress" aria-label="現在のフェーズの進捗" max="${timer.duration_seconds}" value="${timer.duration_seconds-timer.remaining_seconds}"></progress>
+      ${timer.cycle_rounds?`<span>集中完了 ${timer.completed_focus_rounds}/${timer.cycle_rounds} ・ 次 ${timer.next_phase?phases[timer.next_phase]:'サイクル終了'}<br>サイクルの集中時間 <time id="cycle-focus-time">${fmt(timer.prior_focus_seconds)}</time></span>`:''}
+      ${timer.task_title?`<strong>${esc(timer.task_title)}</strong>`:''}
+      ${project?`<span>プロジェクト ${esc(project.name)}</span>`:''}
+    </div>`:''}
+    <p>累計集中時間 <time id="total-focus-time">${fmt(state.recorded_focus_seconds)}</time></p>
+    <p id="timer-sync" class="muted small" role="status" hidden>接続待ち。最新の状態を確認できません。</p>
+    <div class="row centered timer-controls">${timer?
+      button(action==='start'?'開始':action==='resume'?'再開':'一時停止','timer-action',action,'primary')+
+      button('途中終了','timer-action','stop')+button('スキップ','timer-action','skip')+button('リセット','timer-action','reset'):
+      view==='home'?button('ポモドーロを開始','start-free','','primary')+button('タイマー設定','nav','focus'):''}</div></div>`;
+}
+
+function timerForm(tasks:Task[]) {
+  const pomodoro=timerDraft.mode==='pomodoro';
+  const pause=timerDraft.mode==='single-break';
+  const prefs=state.timer_preferences;
+  return `<form id="custom-timer" class="inline-form">
+    ${select('モード','mode',[['pomodoro','ポモドーロ'],['single-focus','単発の集中'],['single-break','単発の休憩']],timerDraft.mode)}
+    ${projectPicker(state.projects,timerDraft.project_id)}
+    <label>タスク<select name="task_id"><option value="">指定なし</option>
+      ${tasks.map(task=>`<option value="${esc(task.id)}" ${task.id===timerDraft.task_id?'selected':''}>${esc(task.title)}</option>`).join('')}
+    </select></label>
+    ${field(pause?'休憩（分）':'集中（分）','minutes',timerDraft.minutes,'number',`min="1" max="180" ${pomodoro?`placeholder="${prefs.focus_minutes}"`:'required'}`)}
+    <label ${pomodoro?'':'hidden'}>短休憩（分）<input type="number" min="1" max="60" name="break_minutes" value="${esc(timerDraft.break_minutes)}" placeholder="${prefs.short_break_minutes}" ${pomodoro?'':'disabled'}></label>
+    <button class="primary" ${state.timer?'disabled':''}>${pomodoro?'ポモドーロを開始':'開始'}</button>
+    ${button('ポモドーロ設定','nav','settings')}</form>`;
+}
 function focus(){
   const tasks=categoryRows(state.tasks,'focus').filter(t=>t.status!=='done');
   const history=categoryHistory('focus');
   return `<div class="view-tools">${categoryFilter('focus',state.tasks)}</div>
-    <div class="dashboard"><section class="panel">${timerCard()}
-      <form id="custom-timer" class="inline-form">${projectPicker(state.projects)}
-        <label>タスク<select name="task_id"><option value="">指定なし</option>
-          ${tasks.map(t=>`<option value="${esc(t.id)}">${esc(t.title)}</option>`).join('')}
-        </select></label>
-        <label>分<input type="number" min="1" max="180" name="minutes" value="25" required></label>
-        <button class="primary" ${state.timer?'disabled':''}>開始</button>
-      </form></section>
+    <div class="dashboard"><section class="panel">${timerCard()}${timerForm(tasks)}</section>
       <section class="panel"><div class="panel-head"><h2>作業履歴</h2></div>
         ${history.slice(0,30).map(h=>`<div class="history-row"><div class="grow">
           <strong>${esc(h.task_title||(h.kind==='focus'?'集中':'休憩'))}</strong>
-          <small>${dateLabel(h.started_at)} ・ ${h.status==='completed'?'完了':'停止'}</small>
+          <small>${dateLabel(h.started_at)} ・ ${h.cycle_rounds?`${h.kind==='focus'?'集中':h.break_type==='long'?'長休憩':'短休憩'} ${h.cycle_round}/${h.cycle_rounds} ・ `:''}${h.status==='completed'?h.kind==='focus'&&h.cycle_rounds&&h.cycle_round===h.cycle_rounds?'ポモドーロ完了':'完了':h.finish_reason==='skip'?'スキップ':h.finish_reason==='reset'?'リセット':'途中終了'}</small>
         </div><strong>${fmt(h.elapsed_seconds)}</strong></div>`).join('')||empty('該当する履歴はありません')}
       </section></div>`;
 }
 function devicePage(){return `<section class="panel"><div class="panel-head"><h2>端末を登録</h2><a class="secondary" href="/kiosk" target="_blank" rel="noopener">Kiosk画面を開く ↗</a></div><p class="muted">表示専用端末です。各予定・タスク・ノートで「Kioskに表示」をオンにしたものだけが見えます。</p><form id="device-form" class="inline-form"><label>端末名<input name="name" required maxlength="100" placeholder="デスクモニター"></label><button class="primary">登録コード発行</button></form><div id="pair-code"></div></section><section class="panel"><div class="panel-head"><h2>登録端末</h2>${button('更新','refresh-devices')}</div><div id="device-list">${deviceRows()}</div></section>`;}
 function deviceRows(){return devices.map(d=>`<div class="history-row"><div class="grow"><strong>${esc(d.name)}</strong><small>${d.revoked_at?'解除済み':d.paired_at?'登録済み':'ペアリング待ち'} ${d.last_seen_at?' ・ 最終通信 '+esc(new Date(d.last_seen_at).toLocaleString('ja-JP')):''}</small></div>${!d.revoked_at?button('解除','revoke-device',d.id,'danger'):''}</div>`).join('')||empty('登録端末はありません');}
 async function loadDevices(){devices=await api<Device[]>('/devices');const el=document.querySelector('#device-list');if(el)el.innerHTML=deviceRows();}
-function settings(){return `<section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p><p class="muted">単一ユーザー向けの試作版。すべてのデータは自分のサーバーに保存します。</p></section>`;}
+function settings(){
+  const prefs=state.timer_preferences;
+  const timerSettings=`<section class="panel"><h2>ポモドーロ設定</h2><form id="timer-preferences" class="inline-form">
+    ${field('集中（分）','focus_minutes',prefs.focus_minutes,'number','min="1" max="180" required')}
+    ${field('短休憩（分）','short_break_minutes',prefs.short_break_minutes,'number','min="1" max="60" required')}
+    ${field('長休憩（分）','long_break_minutes',prefs.long_break_minutes,'number','min="1" max="60" required')}
+    <div class="timer-preference-checks">${check('休憩を自動開始','auto_start_break',prefs.auto_start_break)}${check('集中を自動開始','auto_start_focus',prefs.auto_start_focus)}</div>
+    <button class="primary">タイマー設定を保存</button></form></section>`;
+  return `${timerSettings}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p><div class="mobile-logout">${button('ログアウト','logout')}</div></section>`;
+}
 function kioskMonth(events:DisplayEvent[]){const d=new Date(),first=new Date(d.getFullYear(),d.getMonth(),1),last=new Date(d.getFullYear(),d.getMonth()+1,0);let cells=['日','月','火','水','木','金','土'].map(x=>`<span class="mini-week">${x}</span>`).join('');for(let i=0;i<first.getDay();i++)cells+='<span></span>';for(let i=1;i<=last.getDate();i++){const x=new Date(d.getFullYear(),d.getMonth(),i),has=dayEvents(day(x),events).length>0;cells+=`<span class="mini-day ${i===d.getDate()?'mini-today':''} ${has?'mini-has-event':''}">${i}</span>`;}return `<section class="panel kiosk-month"><div class="panel-head"><h2>${d.getMonth()+1}月のカレンダー</h2></div><div class="mini-calendar">${cells}</div><p class="small muted">下線：公開済みの予定あり</p></section>`;}
 function renderKiosk(){if(!kioskState)return;const events=categoryRows(kioskState.events,'kiosk'),tasks=categoryRows(kioskState.tasks,'kiosk'),es=dayEvents(today(),events);app.innerHTML=`<main class="kiosk-screen"><header class="kiosk-head"><div><p class="eyebrow">PERSONAL WORKSPACE / ${esc(kioskState.device.name||'KIOSK')}</p><h1 id="clock">${new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'})}</h1><p id="clock-date">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</p></div><div><span id="sync-status" class="pill">同期済み</span> ${button('全画面','fullscreen','','ghost')} ${button('解除画面','kiosk-logout','','ghost')}</div></header><div class="view-tools">${categoryFilter('kiosk',[...state.events,...state.tasks])}</div><div class="dashboard kiosk-grid">${kioskMonth(events)}<section class="panel"><div class="panel-head"><h2>今日の予定</h2><span class="pill">${es.length} 件</span></div>${es.map(e=>eventRow(e,false)).join('')||empty('表示対象の予定はありません')}</section><section class="panel"><div class="panel-head"><h2>タスク</h2><span class="pill">${tasks.length} 件</span></div>${tasks.slice(0,12).map(t=>taskRow(t,false)).join('')||empty('表示対象のタスクはありません')}</section><section class="panel kiosk-notes"><div class="panel-head"><h2>備忘録</h2></div><div class="kiosk-note-grid">${kioskState.notes.map(n=>`<article><h3>${esc(n.title)}</h3><div class="markdown">${markdown(n.content)}</div>${!vendor?'<p class="muted small">簡易プレビュー：リッチ編集・Mermaid・数式を使用するには npm run build が必要です。</p>':''}</article>`).join('')||empty('表示対象のノートはありません')}</div></section></div><footer>閲覧専用 ・ 15秒ごとに更新 ・ 最終同期 ${new Date(lastSync).toLocaleTimeString('ja-JP')}</footer></main>`;}
-function updateClock(){const c=document.querySelector('#clock');if(c)c.textContent=new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});const cd=document.querySelector('#clock-date');if(cd)cd.textContent=new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'});const sync=document.querySelector('#sync-status');if(sync)sync.textContent=Date.now()-lastSync>35000?'通信停止 / 古いデータ':'同期済み';const t=state.timer,el=document.querySelector('#timer-value');if(t&&el){const rem=Math.max(0,t.duration_seconds-t.elapsed_seconds-(t.status==='running'&&t.segment_started_at?Math.max(0,Math.floor((Date.now()+timerOffset-Date.parse(t.segment_started_at))/1000)):0));el.textContent=fmt(rem);if(rem===0&&t.status==='running'&&!busy){busy=true;void refresh().finally(()=>busy=false);}}}
+function updateClock(){
+  const time=Date.now();
+  const c=document.querySelector('#clock');
+  if(c)c.textContent=new Date(time).toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});
+  const cd=document.querySelector('#clock-date');
+  if(cd)cd.textContent=new Date(time).toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'});
+  const stale=syncFailed||!navigator.onLine||time-lastSync>35_000;
+  const sync=document.querySelector('#sync-status');
+  if(sync)sync.textContent=stale?'通信停止 / 古いデータ':'同期済み';
+  const timerSync=document.querySelector<HTMLElement>('#timer-sync');
+  if(timerSync)timerSync.hidden=!stale;
+  const timer=state.timer,el=document.querySelector('#timer-value');
+  if(!timer||!el)return;
+  const running=timer.status==='running'&&timer.segment_started_at?Math.max(0,time+timerOffset-Date.parse(timer.segment_started_at)):0;
+  const spent=Math.min(timer.duration_seconds,Math.floor(((timer.elapsed_milliseconds??timer.elapsed_seconds*1000)+running)/1000));
+  const remaining=timer.duration_seconds-spent;
+  el.textContent=fmt(remaining);
+  const progress=document.querySelector<HTMLProgressElement>('#phase-progress');
+  if(progress)progress.value=spent;
+  const activeFocus=timer.kind==='focus'?spent:0;
+  const cycleFocus=document.querySelector('#cycle-focus-time');
+  if(cycleFocus)cycleFocus.textContent=fmt(timer.prior_focus_seconds+activeFocus);
+  const totalFocus=document.querySelector('#total-focus-time');
+  if(totalFocus)totalFocus.textContent=fmt(state.recorded_focus_seconds+activeFocus);
+  if(remaining===0&&timer.status==='running'&&navigator.onLine&&!busy&&time>=timerSyncAt){
+    busy=true;
+    timerSyncAt=time+(stale?15_000:2000);
+    void refresh(false).finally(()=>{busy=false;});
+  }
+}
 const field=(label:string,name:string,value:unknown='',type='text',extra='')=>`<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;
 const area=(label:string,name:string,value:unknown='',rows=4)=>`<label>${label}<textarea name="${name}" rows="${rows}">${esc(value)}</textarea></label>`;
 const select=(label:string,name:string,options:[string,string][],value:unknown)=>`<label>${label}<select name="${name}">${options.map(([v,t])=>`<option value="${esc(v)}" ${v===value?'selected':''}>${esc(t)}</option>`).join('')}</select></label>`;
@@ -238,6 +323,7 @@ document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement)
   renderApp();
   if(view==='kiosk')await loadDevices();
   if(view==='projects')await loadEffort();
+  if(view==='settings')await loadNotifications();
 }else if(a==='project-select'){
   selectedProject=id;
   renderApp();
@@ -265,7 +351,7 @@ document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement)
   openLinkedNote();
   renderApp();
 }else if(a==='start-project-focus'){
-  await mutate('/timer/start','POST',{project_id:id,kind:'focus',minutes:25});
+  await mutate('/timer/start','POST',{project_id:id,mode:'pomodoro'});
   timerStarted();
 }else if(a==='open-timer-toast'){
   clearTimeout(toastTimer);
@@ -294,7 +380,7 @@ document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement)
 }else if(a==='series-toggle'){
   const series=state.task_series.find(item=>item.id===id);
   if(series)await mutate('/task-series/'+id,'PUT',{enabled:!series.enabled});
-}else if(a==='refresh'){await refresh();if(view==='notes'&&trashedNotes)await loadTrash();if(view==='kiosk')await loadDevices();}else if(a==='logout'){await api('/logout','POST',{});logoutView();}else if(a==='kiosk-logout'){await api('/kiosk/logout','POST',{});logoutView();}else if(a==='fullscreen'){if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}else if(a==='new-task')editor('tasks');else if(a==='edit-task')editor('tasks',id);else if(a==='new-event')editor('events','',id);else if(a==='edit-event')editor('events',id);else if(a==='new-note')editor('notes');else if(a==='edit-note')editor('notes',id);else if(a==='open-trash'){
+}else if(a==='refresh'){await refresh();if(view==='notes'&&trashedNotes)await loadTrash();if(view==='kiosk')await loadDevices();if(view==='settings')await loadNotifications();}else if(a==='logout'){await logoutPush();logoutView();}else if(a==='kiosk-logout'){await api('/kiosk/logout','POST',{});logoutView();}else if(a==='fullscreen'){if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}else if(a==='new-task')editor('tasks');else if(a==='edit-task')editor('tasks',id);else if(a==='new-event')editor('events','',id);else if(a==='edit-event')editor('events',id);else if(a==='new-note')editor('notes');else if(a==='edit-note')editor('notes',id);else if(a==='open-trash'){
   await loadTrash();
 }else if(a==='close-trash'){
   closeTrash();
@@ -310,8 +396,8 @@ document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement)
   await api('/notes/'+id+'/trash','DELETE');
   if(trashedNotes)await loadTrash();
   flash('ノートを完全に削除しました');
-}else if(a==='folder-toggle'||a==='folder-select'||a==='folder-all'){if(a==='folder-toggle'){if(!expandedFolders.delete(id))expandedFolders.add(id);}else{missingNote=false;noteFolder=a==='folder-all'?null:id;expandFolder(id);}renderApp();Array.from(app.querySelectorAll<HTMLButtonElement>('[data-act="'+a+'"]')).find(button=>button.dataset.id===id)?.focus();}else if(a==='select-note'){missingNote=false;noteId=id;renderApp();document.querySelector<HTMLButtonElement>('.note-row.chosen')?.focus();}else if(a==='close-dialog')dialog.close();else if(a==='delete-item'){const table=dialog.querySelector<HTMLFormElement>('form')!.dataset.table;if(!confirm(table==='notes'?'ノートをゴミ箱に移動しますか？':'削除しますか？'))return;await api(`/${table}/${id}`,'DELETE');dialog.close();await refresh();flash(table==='notes'?'ゴミ箱に移動しました':'削除しました');}else if(a==='toggle-task'){const t=state.tasks.find(t=>t.id===id)!;await mutate(`/tasks/${id}`,'PUT',{...t,status:t.status==='done'?'todo':'done'});}else if(a==='filter'){filter=id;renderApp();}else if(a.startsWith('month-')){selectedDate=a==='month-today'?new Date():new Date(selectedDate.getFullYear(),selectedDate.getMonth()+(a==='month-prev'?-1:1),1);renderApp();}else if(['start-task','start-free','start-break'].includes(a)){await mutate('/timer/start','POST',{task_id:a==='start-task'?id:null,kind:a==='start-break'?'break':'focus',minutes:a==='start-break'?5:25});timerStarted();}else if(a==='timer-action'){await mutate('/timer/action','POST',{action:id,id:state.timer?.id});}else if(a==='refresh-devices')await loadDevices();else if(a==='revoke-device'){if(confirm('この端末の登録を解除しますか？')){await api('/devices/'+id,'DELETE');await loadDevices();}}else if(a==='export'){const data=await api('/export');download('workspace-'+today()+'.json',JSON.stringify(data,null,2),'application/json');}else if(a==='export-ics')exportIcs(state.events);else if(a==='export-note'){const n=state.notes.find(n=>n.id===id)!;download(n.title.replace(/[\\/:*?"<>|]/g,'_')+'.md',n.content,'text/markdown;charset=utf-8');}}catch(e){flash(errorMessage(e),true);}});
-document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.target as HTMLFormElement;if(f.dataset.pending)return;f.dataset.pending='1';try{if(f.id==='edit-form')syncRich();const data:Record<string,string>={};for(const [key,value] of new FormData(f)){if(typeof value==='string')data[key]=value;}if(f.id==='login-form'){await api(kioskMode?'/kiosk/pair':'/login','POST',kioskMode?{code:data.credential}:{password:data.credential});await refresh();}else if(f.id==='edit-form'){const table=f.dataset.table!,id=f.dataset.id;const {'category-choice':categoryChoice,'category-custom':customCategory,...fields}=data;const payload:Record<string,unknown>={...fields,kiosk:data.kiosk==='on'};if(table==='tasks')Object.assign(payload,taskPlanningInput(f));if(typeof categoryChoice==='string')payload.category=categoryChoice==='custom'?String(customCategory??'').trim():categoryChoice.slice('category:'.length);if(table==='notes')payload.pinned=data.pinned==='on';if(table==='events'){payload.all_day=data.all_day==='on';if(!payload.all_day){payload.start_at=new Date(String(payload.start_at)).toISOString();payload.end_at=new Date(String(payload.end_at)).toISOString();}}const result=id?{id}:await api<{id:string}>('/'+table,'POST',payload);if(id)await api('/'+table+'/'+id,'PUT',payload);if(table==='notes'){missingNote=false;noteId=id||result.id;const path=folderPath(String(data.folder??''));if(noteFolder!==null&&!inFolder(path,noteFolder))noteFolder=path;expandFolder(path);search='';}dialog.close();await refresh();flash('保存しました');}else if(f.id==='project-form'){
+}else if(a==='folder-toggle'||a==='folder-select'||a==='folder-all'){if(a==='folder-toggle'){if(!expandedFolders.delete(id))expandedFolders.add(id);}else{missingNote=false;noteFolder=a==='folder-all'?null:id;expandFolder(id);}renderApp();Array.from(app.querySelectorAll<HTMLButtonElement>('[data-act="'+a+'"]')).find(button=>button.dataset.id===id)?.focus();}else if(a==='select-note'){missingNote=false;noteId=id;renderApp();document.querySelector<HTMLButtonElement>('.note-row.chosen')?.focus();}else if(a==='close-dialog')dialog.close();else if(a==='delete-item'){const table=dialog.querySelector<HTMLFormElement>('form')!.dataset.table;if(!confirm(table==='notes'?'ノートをゴミ箱に移動しますか？':'削除しますか？'))return;await api(`/${table}/${id}`,'DELETE');dialog.close();await refresh();flash(table==='notes'?'ゴミ箱に移動しました':'削除しました');}else if(a==='toggle-task'){const t=state.tasks.find(t=>t.id===id)!;await mutate(`/tasks/${id}`,'PUT',{...t,status:t.status==='done'?'todo':'done'});}else if(a==='filter'){filter=id;renderApp();}else if(a.startsWith('month-')){selectedDate=a==='month-today'?new Date():new Date(selectedDate.getFullYear(),selectedDate.getMonth()+(a==='month-prev'?-1:1),1);renderApp();}else if(a==='start-task'||a==='start-free'){await mutate('/timer/start','POST',{task_id:a==='start-task'?id:null,mode:'pomodoro'});timerStarted();}else if(a==='timer-action'){const active=state.timer;if(!active)return;try{await mutate('/timer/action','POST',{action:id,id:active.id,revision:active.revision});}catch(error){if(error instanceof ApiError&&error.status===409)await refresh();throw error;}}else if(a==='refresh-devices')await loadDevices();else if(a==='revoke-device'){if(confirm('この端末の登録を解除しますか？')){await api('/devices/'+id,'DELETE');await loadDevices();}}else if(a==='export'){const data=await api('/export');download('workspace-'+today()+'.json',JSON.stringify(data,null,2),'application/json');}else if(a==='export-ics')exportIcs(state.events);else if(a==='export-note'){const n=state.notes.find(n=>n.id===id)!;download(n.title.replace(/[\\/:*?"<>|]/g,'_')+'.md',n.content,'text/markdown;charset=utf-8');}}catch(e){flash(errorMessage(e),true);}});
+document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.target as HTMLFormElement;if(f.closest('#push-settings')||f.dataset.pending)return;f.dataset.pending='1';try{if(f.id==='edit-form')syncRich();const data:Record<string,string>={};for(const [key,value] of new FormData(f)){if(typeof value==='string')data[key]=value;}if(f.id==='login-form'){await api(kioskMode?'/kiosk/pair':'/login','POST',kioskMode?{code:data.credential}:{password:data.credential});await refresh();}else if(f.id==='edit-form'){const table=f.dataset.table!,id=f.dataset.id;const {'category-choice':categoryChoice,'category-custom':customCategory,...fields}=data;const payload:Record<string,unknown>={...fields,kiosk:data.kiosk==='on'};if(table==='tasks')Object.assign(payload,taskPlanningInput(f));if(typeof categoryChoice==='string')payload.category=categoryChoice==='custom'?String(customCategory??'').trim():categoryChoice.slice('category:'.length);if(table==='notes')payload.pinned=data.pinned==='on';if(table==='events'){payload.all_day=data.all_day==='on';if(!payload.all_day){payload.start_at=new Date(String(payload.start_at)).toISOString();payload.end_at=new Date(String(payload.end_at)).toISOString();}}const result=id?{id}:await api<{id:string}>('/'+table,'POST',payload);if(id)await api('/'+table+'/'+id,'PUT',payload);if(table==='notes'){missingNote=false;noteId=id||result.id;const path=folderPath(String(data.folder??''));if(noteFolder!==null&&!inFolder(path,noteFolder))noteFolder=path;expandFolder(path);search='';}dialog.close();await refresh();flash('保存しました');}else if(f.id==='project-form'){
   const id=f.dataset.id;
   if(id){
     await api('/projects/'+id,'PUT',data);
@@ -332,12 +418,20 @@ document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.tar
   effortPeriod=data.period==='month'?'month':'week';
   effortDate=data.date;
   await loadEffort();
-}else if(f.id==='device-form'){const d=await api<{code:string}>('/devices','POST',data);const el=document.querySelector('#pair-code');if(el)el.innerHTML=`<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;f.reset();await loadDevices();}else if(f.id==='custom-timer'){await mutate('/timer/start','POST',{...data,kind:'focus'});timerStarted();}}catch(e){flash(errorMessage(e),true);}finally{delete f.dataset.pending;}});
+}else if(f.id==='device-form'){const d=await api<{code:string}>('/devices','POST',data);const el=document.querySelector('#pair-code');if(el)el.innerHTML=`<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;f.reset();await loadDevices();}else if(f.id==='timer-preferences'){await mutate('/timer/preferences','PUT',{...data,auto_start_break:data.auto_start_break==='on',auto_start_focus:data.auto_start_focus==='on'});flash('ポモドーロ設定を保存しました');}else if(f.id==='custom-timer'){await mutate('/timer/start','POST',{...data,mode:data.mode==='pomodoro'?'pomodoro':'single',kind:data.mode==='single-break'?'break':'focus'});timerStarted();}}catch(e){flash(errorMessage(e),true);}finally{delete f.dataset.pending;}});
 document.addEventListener('toggle',ev=>{const details=ev.target as HTMLDetailsElement;if(details.isConnected&&details.matches('.calendar-tray'))calendarTrayOpen=details.open;},true);
 document.addEventListener('compositionend',ev=>{const el=ev.target as HTMLInputElement;if(el.id==='search')el.dispatchEvent(new Event('input',{bubbles:true}));});
-document.addEventListener('input',ev=>{const el=ev.target as HTMLInputElement;if(el.id==='search'&&!(ev as InputEvent).isComposing){search=el.value;const pos=el.selectionStart;renderApp();const next=document.querySelector<HTMLInputElement>('#search');next?.focus();if(pos!==null)next?.setSelectionRange(pos,pos);}if(el.name==='content'){const p=document.querySelector('#md-preview');if(p){p.innerHTML=markdown(el.value);void vendor?.enhance(p);}}});
-document.addEventListener('change',ev=>{const el=ev.target as HTMLInputElement;if(el.name==='category-filter'){const page=kioskMode?'kiosk':view as CategoryView;categoryFilters[page]=el.value==='all'?null:{value:el.value.slice('category:'.length)};renderApp();document.querySelector<HTMLSelectElement>('[name=category-filter]')?.focus();return;}if(el.name==='category-choice'){const wrap=dialog.querySelector<HTMLElement>('#custom-category')!,custom=wrap.querySelector('input')!;wrap.hidden=custom.disabled=el.value!=='custom';custom.required=!wrap.hidden;if(!wrap.hidden)custom.focus();return;}if(el.id==='attachment-input'){void uploadFiles(el);return;}if(el.dataset.boardTask){const t=state.tasks.find(t=>t.id===el.dataset.boardTask);if(t)void mutate('/tasks/'+t.id,'PUT',{...t,status:el.value}).catch(e=>flash(errorMessage(e),true));return;}if(el.name==='all_day'){const start=dialog.querySelector<HTMLInputElement>('[name=start_at]')!,end=dialog.querySelector<HTMLInputElement>('[name=end_at]')!;const s=start.value.slice(0,10),e=end.value.slice(0,10);start.type=end.type=el.checked?'date':'datetime-local';if(el.checked){start.value=s;const next=fromDay(s);next.setDate(next.getDate()+1);end.value=e>s?e:day(next);}else{start.value=s+'T09:00';end.value=(e||s)+'T10:00';}}});
-void loadVendor().then(ok=>{if(ok){const link=document.createElement('link');link.rel='stylesheet';link.href='/assets/vendor/editor.css';document.head.append(link);if(authenticated&&!dialog.open)renderApp();}});void fetch('/health').then(async r=>{if(r.ok){const h=await r.json();if(typeof h.version==='string')version=h.version;}}).catch(()=>{}).then(()=>refresh());setInterval(updateClock,1000);setInterval(()=>{if(authenticated&&!dragging){if(kioskMode)void refresh();else if(!dialog.open&&!document.querySelector('#pair-code .pair')&&view!=='focus'&&!document.querySelector('input:focus,textarea:focus,select:focus'))void refresh(false);else if(view==='focus'&&!dialog.open)void refresh(false);}},15000);
+document.addEventListener('input',ev=>{const el=ev.target as HTMLInputElement;if(el.name!=='mode'&&el.form?.id==='custom-timer'&&Object.hasOwn(timerDraft,el.name))timerDraft[el.name as keyof typeof timerDraft]=el.value;if(el.id==='search'&&!(ev as InputEvent).isComposing){search=el.value;const pos=el.selectionStart;renderApp();const next=document.querySelector<HTMLInputElement>('#search');next?.focus();if(pos!==null)next?.setSelectionRange(pos,pos);}if(el.name==='content'){const p=document.querySelector('#md-preview');if(p){p.innerHTML=markdown(el.value);void vendor?.enhance(p);}}});
+document.addEventListener('change',ev=>{const el=ev.target as HTMLInputElement;if(el.name==='mode'&&el.form?.id==='custom-timer'){timerDraft.mode=el.value;timerDraft.minutes=el.value==='pomodoro'?'':el.value==='single-break'?'5':'25';renderApp();document.querySelector<HTMLSelectElement>('#custom-timer [name=mode]')?.focus();return;}if(el.name==='category-filter'){const page=kioskMode?'kiosk':view as CategoryView;categoryFilters[page]=el.value==='all'?null:{value:el.value.slice('category:'.length)};renderApp();document.querySelector<HTMLSelectElement>('[name=category-filter]')?.focus();return;}if(el.name==='category-choice'){const wrap=dialog.querySelector<HTMLElement>('#custom-category')!,custom=wrap.querySelector('input')!;wrap.hidden=custom.disabled=el.value!=='custom';custom.required=!wrap.hidden;if(!wrap.hidden)custom.focus();return;}if(el.id==='attachment-input'){void uploadFiles(el);return;}if(el.dataset.boardTask){const t=state.tasks.find(t=>t.id===el.dataset.boardTask);if(t)void mutate('/tasks/'+t.id,'PUT',{...t,status:el.value}).catch(e=>flash(errorMessage(e),true));return;}if(el.name==='all_day'){const start=dialog.querySelector<HTMLInputElement>('[name=start_at]')!,end=dialog.querySelector<HTMLInputElement>('[name=end_at]')!;const s=start.value.slice(0,10),e=end.value.slice(0,10);start.type=end.type=el.checked?'date':'datetime-local';if(el.checked){start.value=s;const next=fromDay(s);next.setDate(next.getDate()+1);end.value=e>s?e:day(next);}else{start.value=s+'T09:00';end.value=(e||s)+'T10:00';}}});
+if(!kioskMode)initializePwa(path=>{
+  view=linkedView(path);
+  history.replaceState(null,'',path);
+  if(authenticated){renderApp();void refresh(false);if(view==='settings')void loadNotifications();}
+},flash);
+window.addEventListener('online',()=>{if(authenticated)void refresh(false);else void refresh();});
+window.addEventListener('offline',updateClock);
+document.addEventListener('visibilitychange',()=>{if(authenticated&&!document.hidden)void refresh(false);});
+void loadVendor().then(ok=>{if(ok){const link=document.createElement('link');link.rel='stylesheet';link.href='/assets/vendor/editor.css';document.head.append(link);if(authenticated&&!dialog.open&&view!=='settings')renderApp();}});void fetch('/health').then(async r=>{if(r.ok){const h=await r.json();if(typeof h.version==='string')version=h.version;}}).catch(()=>{}).then(()=>refresh());setInterval(updateClock,1000);setInterval(()=>{if(authenticated&&!dragging){if(kioskMode)void refresh();else if(!dialog.open&&!document.querySelector('#pair-code .pair')&&view!=='focus'&&!document.querySelector('input:focus,textarea:focus,select:focus'))void refresh(false);else if(view==='focus'&&!dialog.open)void refresh(false);}},15000);
 
 function syncRich(){if(!rich)return;const source=dialog.querySelector<HTMLTextAreaElement>('[name=content]');if(source){source.value=rich.getMarkdown();source.dispatchEvent(new Event('input',{bubbles:true}));}rich.destroy();rich=undefined;const host=dialog.querySelector<HTMLElement>('#rich-editor');if(host)host.hidden=true;const pane=dialog.querySelector<HTMLElement>('#source-editor');if(pane)pane.hidden=false;}
 dialog.addEventListener('close',()=>{rich?.destroy();rich=undefined;});

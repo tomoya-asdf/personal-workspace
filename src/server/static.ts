@@ -3,10 +3,11 @@ import { extname, resolve } from 'node:path';
 import { fail, type RequestContext } from './http.ts';
 
 const files=new Set([
-  '/style.css','/manifest.webmanifest','/icon.svg',
+  '/style.css','/manifest.webmanifest','/icon.svg','/sw.js','/offline.html',
+  '/icons/workspace-192.png','/icons/workspace-512.png','/icons/workspace-maskable.png','/icons/apple-touch-icon.png',
   '/assets/app.js','/assets/api.js','/assets/export.js','/assets/format.js',
   '/assets/recurrence.js','/assets/enhancements.js',
-  '/assets/project-view.js','/assets/task-planning.js',
+  '/assets/project-view.js','/assets/task-planning.js','/assets/pwa.js',
   '/assets/notes/markdown.js','/assets/notes/view.js',
 ]);
 const types:Record<string,string>={
@@ -25,6 +26,7 @@ export async function staticPage({res,p,m}:RequestContext){
     : files.has(p)||/^\/assets\/vendor\/[a-zA-Z0-9_.-]+$/.test(p)?p.slice(1):undefined;
   if(!file)fail(404,'Not found');
   const data=await readFile(resolve('public',file)).catch(()=>fail(404,'Not found'));
+  if(p==='/offline.html'||p==='/icons/workspace-192.png')res.setHeader('X-Workspace-Public-Asset','1');
   res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});
   return res.end(m==='HEAD'?undefined:data);
 }

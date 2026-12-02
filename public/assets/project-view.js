@@ -20,7 +20,7 @@ function linkedRecords(state, project) {
     const notes = state.notes.filter(note => note.project_id === project.id);
     const work = state.history.filter(session => session.project_id === project.id && session.kind === 'focus').slice(0, 10);
     return `<section class="panel"><div class="panel-head"><h2>${esc(project.name)}</h2>
-    <div class="row">${button('プロジェクトを編集', 'project-edit', project.id)}${button('25分集中', 'start-project-focus', project.id)}</div>
+    <div class="row">${button('プロジェクトを編集', 'project-edit', project.id)}${button('ポモドーロを開始', 'start-project-focus', project.id)}</div>
     </div>${project.description ? `<p class="project-description">${esc(project.description)}</p>` : ''}
     <div class="project-records">
       <section><div class="panel-head"><h3>タスク</h3>${button('＋ タスク', 'project-add-task', project.id)}</div>

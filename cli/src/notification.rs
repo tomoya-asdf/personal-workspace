@@ -127,13 +127,23 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
                 for h in rows(&s, "history") {
                     if val(h, "status") == "completed"
                         && DateTime::parse_from_rfc3339(val(h, "ended_at"))
-                            .map(|d| d.with_timezone(&Utc) >= since)
+                            .map(|d| {
+                                let ended = d.with_timezone(&Utc);
+                                ended >= since && ended >= now - Duration::minutes(5)
+                            })
                             .unwrap_or(false)
                         && seen.insert(format!("timer:{}", val(h, "id")))
                     {
+                        let last_focus = h["cycle_round"].as_u64().is_some()
+                            && h["cycle_round"] == h["cycle_rounds"];
+                        let title = match (val(h, "kind"), last_focus) {
+                            ("break", _) => "休憩終了",
+                            (_, true) => "ポモドーロ完了",
+                            _ => "集中終了",
+                        };
                         notify(
                             api,
-                            "ポモドーロ完了",
+                            title,
                             if val(h, "task_title").is_empty() {
                                 "タイマーが完了しました"
                             } else {

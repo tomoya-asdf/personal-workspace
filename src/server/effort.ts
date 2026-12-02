@@ -3,7 +3,7 @@ import type { EffortReport, EffortRow, TaskRecord, TimerSession } from '../share
 import { fail, json, type RequestContext } from './http.ts';
 import { addDays, isoDay, tokyoDate, tokyoStart } from './planning-dates.ts';
 import { listProjects } from './projects.ts';
-import { active } from './timer.ts';
+import { advanceTimer } from './timer.ts';
 import { choice, date } from './validation.ts';
 
 export function reportRange(period:'week'|'month',anchor:string){
@@ -51,6 +51,8 @@ export async function effort({db,res,p,m,url}:RequestContext){
   const period=choice(url.searchParams.get('period')??undefined,['week','month'],'week');
   const anchor=date(url.searchParams.get('date'))??tokyoDate();
   if(anchor<'0001-01-01'||anchor>'9998-12-31')fail(400,'基準日は0001年から9998年の範囲で指定してください');
-  await active(db);
-  return json(res,await db.transaction(transaction=>effortReport(transaction,period,anchor)));
+  return json(res,await db.transaction(async transaction=>{
+    await advanceTimer(transaction);
+    return effortReport(transaction,period,anchor);
+  }));
 }

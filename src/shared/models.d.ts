@@ -148,9 +148,51 @@ export interface TimerSession {
   ended_at: string | null;
   active_slot: 1 | null;
   project_id: string | null;
+  cycle_id: string | null;
+  cycle_round: number | null;
+  revision: number;
+  cycle_rounds?: number | null;
+  break_type: 'short' | 'long' | null;
+  awaiting_start: Flag;
+  finish_reason: 'skip' | 'reset' | null;
+  elapsed_milliseconds: number | null;
 }
 
-export type ActiveTimer = TimerSession & {remaining_seconds:number};
+export type TimerPhase = 'focus' | 'short-break' | 'long-break' | 'single-break';
+export interface TimerPreferences {
+  focus_minutes:number;
+  short_break_minutes:number;
+  long_break_minutes:number;
+  auto_start_break:boolean;
+  auto_start_focus:boolean;
+}
+
+export type ActiveTimer = TimerSession & {
+  remaining_seconds:number;
+  cycle_rounds:number|null;
+  completed_focus_rounds:number;
+  prior_focus_seconds:number;
+  phase:TimerPhase;
+  next_phase:TimerPhase|null;
+};
+
+export type NotificationKind = 'focus-ended' | 'break-ended' | 'cycle-ended';
+export type NotificationPreferences = Record<NotificationKind,boolean>;
+export interface PushDevice {
+  id: string;
+  name: string;
+  endpoint_hash: string;
+  enabled: boolean;
+  needs_registration: boolean;
+  created_at: string;
+  last_accepted_at: string | null;
+  preferences: NotificationPreferences;
+}
+export interface NotificationSettings {
+  public_key: string | null;
+  preferences: NotificationPreferences;
+  devices: PushDevice[];
+}
 export type DisplayEvent = Pick<Event, 'id' | 'title' | 'start_at' | 'end_at' | 'all_day' | 'color' | 'repeat_rule' | 'repeat_until' | 'category'>;
 export type DisplayTask = Pick<Task, 'id' | 'title' | 'status' | 'priority' | 'due_date' | 'category'>;
 
@@ -161,6 +203,8 @@ export interface WorkspaceState {
   events: Event[];
   notes: Note[];
   timer: ActiveTimer | null;
+  timer_preferences: TimerPreferences;
+  recorded_focus_seconds: number;
   history: TimerSession[];
   server_now: string;
 }

@@ -82,3 +82,17 @@
 .calendar-task > .ghost { flex: none }
 #toast.toast-action { padding: 0 }
 #toast.toast-action > button { background: transparent; color: inherit; padding: 12px 18px; white-space: normal; text-align: left }
+.timer-controls,.push-controls{flex-wrap:wrap}
+.timer-detail{width:min(100%,19rem);display:grid;gap:6px;text-align:center}
+.timer-detail progress{width:100%;accent-color:var(--accent)}
+.timer-preference-checks{display:grid;gap:5px}
+.timer-controls:empty{display:none}
+.pwa-install{margin:8px 0 20px}
+.push-global,.push-device{display:grid;gap:8px;padding:12px 0}
+.push-global{margin-bottom:8px;border-bottom:1px solid var(--line)}
+.push-device{border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.push-device:last-child{border-bottom:0}
+.push-device form{display:grid;gap:10px}
+.push-device input[name=name]{max-width:25rem}
+.mobile-logout{display:none}
+@media(max-width:650px){.mobile-logout{display:block;margin-top:12px}}

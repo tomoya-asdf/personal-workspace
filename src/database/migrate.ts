@@ -2,11 +2,15 @@ import type { Db } from './connection.ts';
 import { applySchema } from './migrations/001-initial.ts';
 import { addNoteTrash } from './migrations/002-note-trash.ts';
 import { addProjectPlanning } from './migrations/003-project-planning.ts';
+import { addTimersAndPush } from './migrations/004-timers-push.ts';
+import { addPomodoroSettings } from './migrations/005-pomodoro-settings.ts';
 
 const migrations = [
   {version:1, name:'initial schema', up:applySchema},
   {version:2, name:'note trash', up:addNoteTrash},
   {version:3, name:'project and task planning', up:addProjectPlanning},
+  {version:4, name:'pomodoro and push notifications', up:addTimersAndPush},
+  {version:5, name:'pomodoro preferences and phase controls', up:addPomodoroSettings},
 ];
 
 export async function migrate(db:Db) {

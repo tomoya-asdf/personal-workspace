@@ -25,6 +25,14 @@ export async function auth({db,req,res,p,m}:RequestContext,password:string){
 
 }
 export async function logout({db,req,res,p,m}:RequestContext,password:string){
-    if(p==='/api/logout'&&m==='POST'){await db.run('DELETE FROM sessions WHERE token_hash=?',[sessionHash(cookie(req,'ws_session'),password)]);setCookie(res,'ws_session','',0);return json(res,{ok:true});}
-
+  if(p==='/api/logout'&&m==='POST'){
+    const input=req.headers['content-type']?.split(';',1)[0].trim().toLowerCase()==='application/json'?await body(req):{};
+    const endpoint=typeof input.push_endpoint==='string'&&input.push_endpoint.length<=2048?URL.parse(input.push_endpoint)?.href:undefined;
+    await db.transaction(async tx=>{
+      if(endpoint)await tx.run('DELETE FROM push_devices WHERE endpoint=?',[endpoint]);
+      await tx.run('DELETE FROM sessions WHERE token_hash=?',[sessionHash(cookie(req,'ws_session'),password)]);
+    });
+    setCookie(res,'ws_session','',0);
+    return json(res,{ok:true});
+  }
 }

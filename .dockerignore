@@ -21,3 +21,7 @@
 !public/style.css
 !public/manifest.webmanifest
 !public/icon.svg
+!public/sw.js
+!public/offline.html
+!public/icons/
+!public/icons/*.png
