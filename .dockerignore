@@ -3,7 +3,8 @@
 !Dockerfile
 !package.json
 !package-lock.json
-!tsconfig.json
+!config/
+!config/tsconfig.client.json
 !LICENSE
 !src/
 !src/*.ts

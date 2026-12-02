@@ -1,7 +1,8 @@
 FROM node:24.22.3-bookworm-slim AS build
 WORKDIR /app
-COPY package.json package-lock.json tsconfig.json ./
+COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
+COPY config/tsconfig.client.json ./config/
 COPY src ./src
 COPY vendor ./vendor
 COPY scripts/build-vendor.mjs scripts/npm-notices.mjs ./scripts/

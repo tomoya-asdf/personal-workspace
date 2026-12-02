@@ -8,12 +8,12 @@
     "build": "npm run build:base && node scripts/build-vendor.mjs",
     "start": "node --experimental-strip-types src/server.ts",
     "test": "node --experimental-strip-types --test scripts/*.test.mjs",
-    "build:base": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json",
-    "lint": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p tsconfig.server.json --noUnusedLocals --noUnusedParameters && node scripts/check-source.mjs --lint",
+    "build:base": "tsc -p config/tsconfig.client.json",
+    "typecheck": "tsc -p config/tsconfig.client.json --noEmit && tsc -p config/tsconfig.server.json",
+    "lint": "tsc -p config/tsconfig.client.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p config/tsconfig.server.json --noUnusedLocals --noUnusedParameters && node scripts/check-source.mjs --lint",
     "format:check": "node scripts/check-source.mjs",
     "check:version": "node scripts/check-version.mjs",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test --config tests/playwright.config.mjs"
   },
   "dependencies": {
     "pg": "8.16.3",

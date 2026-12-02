@@ -1,14 +1,16 @@
 import { defineConfig } from '@playwright/test';
-import { generateVapidKeys } from './scripts/generate-vapid.mjs';
+import { fileURLToPath } from 'node:url';
+import { generateVapidKeys } from '../scripts/generate-vapid.mjs';
 
 const push=generateVapidKeys();
 const port=process.env.WORKSPACE_E2E_PORT||'18080';
 const baseURL=`http://127.0.0.1:${port}`;
 
 export default defineConfig({
-  testDir: 'tests',
+  testDir: '.',
   use: { baseURL },
   webServer: {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
     command: 'node --experimental-strip-types src/server.ts',
     url: `${baseURL}/health`,
     env: {

@@ -80,12 +80,18 @@ test('PWA serves a public offline page and keeps authenticated responses uncache
     return paths.sort();
   });
   expect(cached).toEqual(['/icons/workspace-192.png','/offline.html']);
+  const focusURL=url=>url.pathname==='/'&&url.searchParams.get('view')==='focus';
+  await context.route(focusURL,route=>route.request().serviceWorker()
+    ?route.abort('internetdisconnected'):route.continue());
   await context.setOffline(true);
   try{
     await page.goto('/?view=focus');
     await expect(page.getByRole('heading',{name:'オフラインです'})).toBeVisible();
     expect(await page.evaluate(()=>fetch('/api/state').then(()=>true,()=>false))).toBe(false);
-  }finally{await context.setOffline(false);}
+  }finally{
+    await context.setOffline(false);
+    await context.unroute(focusURL);
+  }
   await page.getByRole('link',{name:'再試行'}).click();
   await expect(page.getByRole('heading',{name:'集中タイマー',exact:true})).toBeVisible();
 });
@@ -406,6 +412,10 @@ test('reuses categories and filters the task list, board, and calendar', async (
   await page.locator('.nav-item[data-id="calendar"]').click();
   await page.locator('[data-act="new-event"]').first().click();
   await dialog.getByLabel('タイトル').fill('カテゴリ付き予定');
+  const start = dialog.locator('[name="start_at"]');
+  const date = (await start.inputValue()).slice(0, 10);
+  await start.fill(`${date}T10:00`);
+  await dialog.locator('[name="end_at"]').fill(`${date}T11:00`);
   await dialog.getByRole('combobox', { name: 'カテゴリ', exact: true }).selectOption({ label: '共通カテゴリ' });
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   await expect(dialog).toBeHidden();
