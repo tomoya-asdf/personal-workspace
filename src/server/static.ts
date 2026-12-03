@@ -9,6 +9,7 @@ const files=new Set([
   '/assets/recurrence.js','/assets/enhancements.js',
   '/assets/project-view.js','/assets/task-planning.js','/assets/pwa.js',
   '/assets/preferences.js','/assets/timer-sounds.js','/assets/search.js',
+  '/assets/shortcuts.js','/assets/command-palette.js',
   '/assets/notes/markdown.js','/assets/notes/view.js',
 ]);
 const types:Record<string,string>={

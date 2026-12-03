@@ -4,12 +4,17 @@ import { createECDH, randomBytes } from 'node:crypto';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-test('collapses the sidebar without discarding the open view and remembers it on reload', async ({page}) => {
+test('keeps the mobile menu visible and remembers the desktop sidebar preference', async ({page}) => {
   await page.goto('/');
   await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
   await page.getByRole('button',{name:'ログイン',exact:true}).click();
   const sidebar=page.getByRole('navigation',{name:'メインメニュー'});
   await expect(sidebar).toBeVisible();
+  const searchButton=sidebar.getByRole('button',{name:'横断検索',exact:true});
+  const homeButton=sidebar.getByRole('button',{name:'ホーム',exact:true});
+  await expect(searchButton).toHaveText('');
+  await expect(searchButton.locator('svg')).toBeVisible();
+  expect((await searchButton.boundingBox()).y).toBeLessThan((await homeButton.boundingBox()).y);
   await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
   const search=page.getByRole('textbox',{name:'検索'});
   await search.fill('入力中の検索');
@@ -23,13 +28,122 @@ test('collapses the sidebar without discarding the open view and remembers it on
   await expect(sidebar).toBeVisible();
   await sidebar.getByRole('button',{name:'設定',exact:true}).click();
   await expect(page.getByRole('heading',{name:'設定',exact:true})).toBeVisible();
+  const brand=page.getByRole('button',{name:'Personal Workspace',exact:true});
+  await brand.click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'メニューを収納'}).click();
   await page.setViewportSize({width:390,height:844});
-  await page.evaluate(()=>localStorage.removeItem('workspace.sidebar'));
   await page.reload();
-  await expect(page.getByRole('button',{name:'メニューを開く'})).toBeVisible();
-  await page.getByRole('button',{name:'メニューを開く'}).click();
+  await expect(sidebar).toBeVisible();
+  await expect(page.locator('#sidebar-toggle')).toBeHidden();
+  expect((await searchButton.boundingBox()).x).toBeLessThan((await homeButton.boundingBox()).x);
   await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
   await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+  await brand.click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+  await page.setViewportSize({width:1280,height:720});
+  await expect(sidebar).toBeHidden();
+  await expect(page.getByRole('button',{name:'メニューを開く'})).toBeVisible();
+});
+
+test('clears the password after a failed login and allows retrying', async ({page}) => {
+  await page.goto('/');
+  const password=page.getByLabel('パスワード');
+  const login=page.getByRole('button',{name:'ログイン',exact:true});
+  await password.fill('incorrect-browser-fixture');
+  await login.click();
+  await expect(page.locator('#toast')).toHaveClass(/error/);
+  await expect(password).toHaveValue('');
+  await expect(password).toBeFocused();
+  await password.fill('workspace-browser-fixture');
+  await login.click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+});
+
+test('opens the displayed note and the focus timer in separate windows', async ({page,context}) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const sidebar=page.getByRole('navigation',{name:'メインメニュー'});
+  const openWindow=page.getByRole('button',{name:'別ウィンドウで開く',exact:true});
+  await expect(sidebar).toBeVisible();
+  const noteTitle='別ウィンドウで開くノート';
+  const response=await page.request.post('/api/notes',{headers:{'X-Workspace':'1'},data:{title:noteTitle}});
+  expect(response.status()).toBe(201);
+  await page.locator('[data-act=refresh]').click();
+  await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
+  await page.getByRole('textbox',{name:'検索',exact:true}).fill(noteTitle);
+  await expect(page.locator('.note-content h2')).toHaveText(noteTitle);
+  const [noteWindow]=await Promise.all([context.waitForEvent('page'),openWindow.click()]);
+  await expect(noteWindow.getByRole('heading',{name:noteTitle,exact:true})).toBeVisible();
+  await expect(noteWindow).toHaveURL(/\?view=notes&note=/);
+  await noteWindow.close();
+  await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+  await sidebar.getByRole('button',{name:'集中タイマー',exact:true}).click();
+  const [timerWindow]=await Promise.all([context.waitForEvent('page'),openWindow.click()]);
+  await expect(timerWindow.getByRole('heading',{name:'集中タイマー',exact:true})).toBeVisible();
+  await expect(timerWindow).toHaveURL(/\?view=focus$/);
+  await timerWindow.close();
+});
+
+test('saves unique keyboard shortcuts and keeps them inactive while typing', async ({page}) => {
+  await page.goto('/?view=settings');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const notesKey=page.getByRole('textbox',{name:'ノート',exact:true});
+  const homeKey=page.getByRole('textbox',{name:'ホーム',exact:true});
+  const searchKey=page.getByRole('textbox',{name:'横断検索',exact:true});
+  await notesKey.press('n');
+  await searchKey.press('Alt+Shift+S');
+  await homeKey.press('n');
+  await expect(page.locator('#toast')).toContainText('「ノート」に設定済み');
+  await expect(homeKey).toHaveValue('');
+  await page.reload();
+  await expect(notesKey).toHaveValue('N');
+  await expect(searchKey).toHaveValue('Alt+Shift+S');
+  await page.keyboard.press('n');
+  await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+  const notesSearch=page.getByRole('textbox',{name:'検索',exact:true});
+  await notesSearch.press('Alt+Shift+S');
+  const searchPanel=page.getByRole('dialog',{name:'横断検索'});
+  await expect(searchPanel).toBeHidden();
+  await notesSearch.blur();
+  await page.keyboard.press('Alt+Shift+S');
+  await expect(searchPanel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button',{name:'設定',exact:true}).click();
+  await page.getByRole('button',{name:'ノートのショートカットを解除'}).click();
+  await expect(notesKey).toHaveValue('');
+  await page.reload();
+  await expect(notesKey).toHaveValue('');
+  await page.keyboard.press('n');
+  await expect(page.getByRole('heading',{name:'設定',exact:true})).toBeVisible();
+});
+
+test('finds and executes commands by name or assigned key in the palette', async ({page}) => {
+  await page.goto('/?view=settings');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const notesKey=page.getByRole('textbox',{name:'ノート',exact:true});
+  await notesKey.press('Alt+Shift+N');
+  await notesKey.blur();
+  await page.keyboard.press('ControlOrMeta+k');
+  const palette=page.getByRole('dialog',{name:'コマンドパレット'});
+  const query=palette.getByRole('combobox',{name:'コマンドを検索'});
+  await expect(query).toBeFocused();
+  await query.press('ArrowDown');
+  await expect(palette.getByRole('option',{name:'ホーム',exact:true})).toHaveAttribute('aria-selected','true');
+  await query.fill('alt+shift+n');
+  await expect(palette.getByRole('option')).toHaveText('ノートAlt+Shift+N');
+  await query.press('Enter');
+  await expect(palette).toBeHidden();
+  await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'コマンドパレット',exact:true}).click();
+  await query.fill('横断検索');
+  await palette.getByRole('option',{name:'横断検索',exact:true}).click();
+  await expect(palette).toBeHidden();
+  await expect(page.getByRole('dialog',{name:'横断検索'})).toBeVisible();
+  await expect(page.locator('.topbar h1')).toHaveText('ノート');
 });
 
 test('orders filtered notes while keeping pinned notes at the top', async ({page}) => {
@@ -109,7 +223,7 @@ test('plays the configured start and clock tick sounds only while the timer runs
   await page.getByRole('button',{name:'途中終了',exact:true}).click();
 });
 
-test('searches across views, filters results and opens a matching note', async ({page}) => {
+test('searches over the current view, preserves it on close and opens a matching note', async ({page}) => {
   await page.goto('/');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');
   await page.getByRole('button',{name:'ログイン',exact:true}).click();
@@ -121,9 +235,22 @@ test('searches across views, filters results and opens a matching note', async (
     const response=await page.request.post('/api/'+collection,{headers:{'X-Workspace':'1'},data});
     expect(response.status()).toBe(201);
   }
-  await page.getByRole('button',{name:'横断検索',exact:true}).click();
-  await page.getByRole('searchbox',{name:'検索語'}).fill('横断テスト');
-  const search=page.getByRole('button',{name:'検索',exact:true});
+  await page.getByRole('button',{name:'タスク',exact:true}).click();
+  const taskSearch=page.getByRole('textbox',{name:'検索',exact:true});
+  await taskSearch.fill('タスクの絞り込み');
+  const searchButton=page.getByRole('button',{name:'横断検索',exact:true});
+  await searchButton.click();
+  const panel=page.getByRole('dialog',{name:'横断検索'});
+  const query=panel.getByRole('searchbox',{name:'検索語'});
+  await expect(query).toBeFocused();
+  await expect(page.locator('.topbar h1')).toHaveText('タスク');
+  await panel.getByRole('button',{name:'閉じる',exact:true}).click();
+  await expect(panel).toBeHidden();
+  await expect(taskSearch).toHaveValue('タスクの絞り込み');
+  await expect(searchButton).toBeFocused();
+  await searchButton.click();
+  await query.fill('横断テスト');
+  const search=panel.getByRole('button',{name:'検索',exact:true});
   await search.click();
   const result=page.locator('#workspace-search-results');
   await expect(result.getByRole('status')).toHaveText('2件');
@@ -132,6 +259,7 @@ test('searches across views, filters results and opens a matching note', async (
   await search.click();
   await expect(result.getByRole('status')).toHaveText('1件');
   await result.getByRole('button',{name:/検索で開くノート/}).click();
+  await expect(panel).toBeHidden();
   await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
   await expect(page.locator('.note-row.chosen')).toContainText('検索で開くノート');
 });
@@ -446,7 +574,7 @@ test('log in, create a note and render Markdown, math, a table, and Mermaid', as
   await expect(page.locator('link[href="/assets/vendor/editor.css"]')).toHaveCount(1);
   await page.locator('.nav-item').filter({ hasText: 'ノート' }).click();
   await page.locator('[data-act="new-note"]').first().click();
-  const dialog = page.locator('dialog');
+  const dialog = page.locator('#editor');
   await dialog.locator('[name="title"]').fill('回帰テスト用ノート');
   await dialog.locator('[name="content"]').fill([
     '# 見出し', '', '|項目|値|', '|---|---|', '|A|B|', '',
@@ -471,7 +599,7 @@ test('saves a note edited in the rich editor', async ({ page }) => {
   await expect(page.locator('link[href="/assets/vendor/editor.css"]')).toHaveCount(1);
   await page.locator('.nav-item').filter({ hasText: 'ノート' }).click();
   await page.locator('[data-act="new-note"]').first().click();
-  const dialog = page.locator('dialog');
+  const dialog = page.locator('#editor');
   await dialog.locator('[name="title"]').fill('リッチ編集テスト');
   await dialog.locator('[name="content"]').fill('編集前の本文');
   await dialog.getByRole('button', { name: 'リッチテキスト' }).click();
@@ -489,7 +617,7 @@ test('creates a task and opens its calendar placement form from the board', asyn
   await page.getByRole('button', { name: 'ログイン', exact: true }).click();
   await page.locator('.nav-item').filter({ hasText: 'タスク' }).click();
   await page.locator('[data-act="new-task"]').first().click();
-  const dialog = page.locator('dialog');
+  const dialog = page.locator('#editor');
   await dialog.locator('[name="title"]').fill('回帰テスト用タスク');
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   await page.locator('[data-act="board-mode"]').click();
@@ -518,7 +646,7 @@ test('reuses categories and filters the task list, board, and calendar', async (
   await page.getByRole('button', { name: 'ログイン', exact: true }).click();
   await page.locator('.nav-item[data-id="tasks"]').click();
   await page.locator('[data-act="new-task"]').click();
-  const dialog = page.locator('dialog');
+  const dialog = page.locator('#editor');
   await dialog.getByLabel('タイトル').fill('カテゴリ付きタスク');
   await dialog.getByRole('combobox', { name: 'カテゴリ', exact: true }).selectOption('custom');
   await dialog.getByLabel('新しいカテゴリ', { exact: true }).fill('共通カテゴリ');

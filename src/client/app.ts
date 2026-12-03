@@ -11,6 +11,8 @@ import { checklistRow, seriesForm, seriesHistory, seriesPanel, taskPlanningField
 import { clearNotifications, initializePwa, loadNotifications, logoutPush, renderNotifications } from './pwa.js';
 import { readPreference, savePreference } from './preferences.js';
 import { workspaceSearch } from './search.js';
+import { workspaceShortcuts } from './shortcuts.js';
+import { workspaceCommandPalette } from './command-palette.js';
 import { playCompletedTimer, pollCompletedTimers, prepareTimerSound, previewTimerSound, renderTimerSounds, resetTimerSounds, setTimerSound, updateTimerSound } from './timer-sounds.js';
 
 const emptyState=():WorkspaceState=>({projects:[],task_series:[],tasks:[],events:[],notes:[],timer:null,history:[],server_now:'',recorded_focus_seconds:0,
@@ -25,13 +27,13 @@ const app=document.querySelector<HTMLDivElement>('#app')!, dialog=document.query
 const kioskMode=location.pathname==='/kiosk';
 const narrowScreen=matchMedia('(max-width:650px)');
 let sidebarPreference=readPreference('sidebar');
-const sidebarCollapsed=()=>sidebarPreference===null?narrowScreen.matches:sidebarPreference==='collapsed';
+const sidebarCollapsed=()=>!narrowScreen.matches&&sidebarPreference==='collapsed';
 const savedSort=readPreference('note-sort');
 let noteSort:NoteSort=savedSort&&Object.hasOwn(noteSortLabels,savedSort)?savedSort as NoteSort:'updated-new';
 const linkedNote=kioskMode?'':new URLSearchParams(location.search).get('note')||'';
 function linkedView(path:string) {
   const view=new URL(path,location.origin).searchParams.get('view');
-  return view==='focus'||view==='settings'?view:'home';
+  return view==='notes'||view==='focus'||view==='settings'?view:'home';
 }
 type CategoryFilter = {value:string}|null;
 type CategoryView = 'home'|'calendar'|'tasks'|'focus'|'kiosk';
@@ -42,15 +44,24 @@ let pendingNote=linkedNote;
 let missingNote=false;
 let rich:RichEditor|undefined;let dragging=false;let boardMode=false;let calendarTrayOpen=true;
 let state=emptyState(), view:string=linkedNote?'notes':linkedView(location.href), selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId='', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
-const globalSearch=workspaceSearch(app,()=>authenticated&&view==='search');
+const globalSearch=workspaceSearch(openSearchResult);
 let timerSyncAt=0, syncFailed=false;
 const defaultTimerDraft=()=>({mode:'pomodoro',minutes:'',break_minutes:'',project_id:'',task_id:''});
 const phases:Record<TimerPhase,string>={'focus':'集中','short-break':'短休憩','long-break':'長休憩','single-break':'休憩'};
 let timerDraft=defaultTimerDraft();
 const statusNames:Record<string,string>={todo:'未着手',doing:'進行中',done:'完了'};
 const priorityNames:Record<string,string>={low:'低',normal:'普通',high:'高'};
-const names:Record<string,string>={home:'ホーム',projects:'プロジェクト',calendar:'カレンダー',tasks:'タスク',notes:'ノート',search:'横断検索',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
-const glyph:Record<string,string>={home:'⌂',projects:'◫',calendar:'▦',tasks:'☑',notes:'▤',search:'⌕',focus:'◷',kiosk:'▣',settings:'⚙'};
+const names:Record<string,string>={search:'横断検索',home:'ホーム',projects:'プロジェクト',calendar:'カレンダー',tasks:'タスク',notes:'ノート',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
+const glyph:Record<string,string>={home:'⌂',projects:'◫',calendar:'▦',tasks:'☑',notes:'▤',focus:'◷',kiosk:'▣',settings:'⚙'};
+const searchIcon='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>';
+const openWindowIcon='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5H5v14h14v-8M13 11l7-7m-6 0h6v6"/></svg>';
+const commandPaletteIcon='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>';
+const paletteKey=/Mac|iPhone|iPad|iPod/.test(navigator.platform)?'Meta+K':'Ctrl+K';
+const shortcuts=workspaceShortcuts(app,{
+  ...names,'notes-window':'ノートを別ウィンドウで開く','focus-window':'集中タイマーを別ウィンドウで開く',
+  'command-palette':'コマンドパレット',
+},{'command-palette':paletteKey},flash);
+const palette=workspaceCommandPalette(()=>shortcuts.commands().filter(command=>command.action!=='command-palette'),runWorkspaceAction,flash);
 const colorClass=(v:DisplayEvent['color'])=>['blue','green','purple','orange','red'].includes(v)?v:'blue';
 const fmt=(s:number)=>`${String(Math.floor(s/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`;
 const duration=(s:number)=>`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`;
@@ -82,6 +93,7 @@ function logoutView(){
   clearNotifications();
   resetTimerSounds();
   globalSearch.reset();
+  palette.close();
   timerDraft=defaultTimerDraft();
   authenticated=false;kioskState=null;closeTrash();state=emptyState();report=null;selectedProject='';effortRequest++;
   app.innerHTML=`<main class="login"><div class="login-card">
@@ -170,6 +182,7 @@ function syncSidebar(){
   const label=collapsed?'メニューを開く':'メニューを収納';
   sidebar.hidden=collapsed;
   sidebar.parentElement?.classList.toggle('sidebar-collapsed',collapsed);
+  toggle.hidden=narrowScreen.matches;
   toggle.setAttribute('aria-expanded',String(!collapsed));
   toggle.setAttribute('aria-label',label);
   toggle.title=label;
@@ -181,15 +194,23 @@ function renderApp(){
   const pages:Record<string,()=>string>={
     home,projects:()=>renderProjects(state,selectedProject,report,effortPeriod,effortDate),calendar,tasks,
     notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders,sort:noteSort}),
-    search:globalSearch.render,focus,kiosk:devicePage,settings,
+    focus,kiosk:devicePage,settings,
   };
   app.innerHTML=`<div class="shell"><aside id="workspace-sidebar" class="sidebar">
-    <div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div>
-    <nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k=>`<button class="nav-item ${view===k?'selected':''}" ${view===k?'aria-current="page"':''} data-act="nav" data-id="${k}"><span aria-hidden="true">${glyph[k]}</span>${names[k]}</button>`).join('')}</nav>
+    <button type="button" class="brand" data-act="nav" data-id="home"><span class="brand-mark" aria-hidden="true">W</span><span>Personal Workspace</span></button>
+    <nav class="nav" aria-label="メインメニュー">${Object.entries(names).map(([key,name])=>{
+      const isSearch=key==='search';
+      return `<button type="button" class="nav-item${isSearch?' nav-search':''}${view===key?' selected':''}"
+        ${view===key?'aria-current="page"':''} ${isSearch?`aria-label="${name}" aria-haspopup="dialog" aria-controls="workspace-search"`:''} data-act="nav" data-id="${key}">
+        ${isSearch?searchIcon:`<span aria-hidden="true">${glyph[key]}</span>${name}`}</button>`;
+    }).join('')}</nav>
     <div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div>
     </aside><main class="main"><header class="topbar">
     <div class="page-heading"><button type="button" id="sidebar-toggle" aria-controls="workspace-sidebar"><span aria-hidden="true">☰</span></button><h1>${names[view]}</h1></div>
-    <div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div>
+    <div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span>
+    <button type="button" class="header-icon" data-act="command-palette" aria-label="コマンドパレット" title="コマンドパレット" aria-haspopup="dialog" aria-controls="command-palette">${commandPaletteIcon}</button>
+    ${view==='notes'||view==='focus'?`<button type="button" class="header-icon" data-act="open-window" aria-label="別ウィンドウで開く" title="別ウィンドウで開く">${openWindowIcon}</button>`:''}
+    <button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div>
     </header>${pages[view]()}</main></div>`;
   syncSidebar();
   updateClock();
@@ -310,7 +331,7 @@ function settings(){
     ${field('長休憩（分）','long_break_minutes',prefs.long_break_minutes,'number','min="1" max="60" required')}
     <div class="timer-preference-checks">${check('休憩を自動開始','auto_start_break',prefs.auto_start_break)}${check('集中を自動開始','auto_start_focus',prefs.auto_start_focus)}</div>
     <button class="primary">タイマー設定を保存</button></form></section>`;
-  return `${timerSettings}${renderTimerSounds()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p><div class="mobile-logout">${button('ログアウト','logout')}</div></section>`;
+  return `${timerSettings}${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p><div class="mobile-logout">${button('ログアウト','logout')}</div></section>`;
 }
 function kioskMonth(events:DisplayEvent[]){const d=new Date(),first=new Date(d.getFullYear(),d.getMonth(),1),last=new Date(d.getFullYear(),d.getMonth()+1,0);let cells=['日','月','火','水','木','金','土'].map(x=>`<span class="mini-week">${x}</span>`).join('');for(let i=0;i<first.getDay();i++)cells+='<span></span>';for(let i=1;i<=last.getDate();i++){const x=new Date(d.getFullYear(),d.getMonth(),i),has=dayEvents(day(x),events).length>0;cells+=`<span class="mini-day ${i===d.getDate()?'mini-today':''} ${has?'mini-has-event':''}">${i}</span>`;}return `<section class="panel kiosk-month"><div class="panel-head"><h2>${d.getMonth()+1}月のカレンダー</h2></div><div class="mini-calendar">${cells}</div><p class="small muted">下線：公開済みの予定あり</p></section>`;}
 function renderKiosk(){if(!kioskState)return;const events=categoryRows(kioskState.events,'kiosk'),tasks=categoryRows(kioskState.tasks,'kiosk'),es=dayEvents(today(),events);app.innerHTML=`<main class="kiosk-screen"><header class="kiosk-head"><div><p class="eyebrow">PERSONAL WORKSPACE / ${esc(kioskState.device.name||'KIOSK')}</p><h1 id="clock">${new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'})}</h1><p id="clock-date">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</p></div><div><span id="sync-status" class="pill">同期済み</span> ${button('全画面','fullscreen','','ghost')} ${button('解除画面','kiosk-logout','','ghost')}</div></header><div class="view-tools">${categoryFilter('kiosk',[...state.events,...state.tasks])}</div><div class="dashboard kiosk-grid">${kioskMonth(events)}<section class="panel"><div class="panel-head"><h2>今日の予定</h2><span class="pill">${es.length} 件</span></div>${es.map(e=>eventRow(e,false)).join('')||empty('表示対象の予定はありません')}</section><section class="panel"><div class="panel-head"><h2>タスク</h2><span class="pill">${tasks.length} 件</span></div>${tasks.slice(0,12).map(t=>taskRow(t,false)).join('')||empty('表示対象のタスクはありません')}</section><section class="panel kiosk-notes"><div class="panel-head"><h2>備忘録</h2></div><div class="kiosk-note-grid">${kioskState.notes.map(n=>`<article><h3>${esc(n.title)}</h3><div class="markdown">${markdown(n.content)}</div>${!vendor?'<p class="muted small">簡易プレビュー：リッチ編集・Mermaid・数式を使用するには npm run build が必要です。</p>':''}</article>`).join('')||empty('表示対象のノートはありません')}</div></section></div><footer>閲覧専用 ・ 15秒ごとに更新 ・ 最終同期 ${new Date(lastSync).toLocaleTimeString('ja-JP')}</footer></main>`;}
@@ -362,11 +383,43 @@ if(table==='events'){const item=state.events.find(r=>r.id===id);const a=date?new
 if(table==='notes'){const item=state.notes.find(r=>r.id===id);html+=`<div class="form-grid">${field('フォルダ（例：仕事/会議）','folder',item?.folder??noteFolder??'','text','maxlength="100"')}${field('タグ（カンマ区切り）','tags',item?.tags,'text','maxlength="300"')}${taskSelect(item?.task_id)}${check('ピン留め','pinned',item?.pinned)}</div><div class="row editor-tools">${button('Markdown','source-mode')}${button('リッチテキスト','rich-mode')}${button('太字','md-format','bold')}${button('見出し','md-format','heading')}${button('表','md-format','table')}${button('Mermaid','md-format','mermaid')}${button('数式','md-format','math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文','content',item?.content,12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item?.content||'')}</div></div></div><input type="hidden" name="version" value="${item?.version||1}">${id?`<section class="attachment-section"><h3>添付ファイル</h3><input type="file" id="attachment-input" multiple><small>1ファイル最大10 MiB。選択すると即時保存し、本文にリンクを挿入します（本文は保存ボタンで確定）。Kioskではファイルは公開しません。</small><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る','note-history',id)}`:'<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;}
 html+=projectPicker(state.projects,record?record.project_id:defaultProject||linked?.project_id)+check('Kioskに表示する（端末に公開）','kiosk',record?.kiosk);dialog.innerHTML=`<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id?'編集':'新規作成'} / ${table==='tasks'?'タスク':table==='events'?'予定':'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id?`<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">${table==='notes'?'ゴミ箱に移動':'削除'}</button>`:''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;dialog.showModal();if(table==='notes'){void vendor?.enhance(dialog);if(id)void loadAttachments(id);}}
 async function mutate(path:string,method:string,data?:object){await api(path,method,data);await refresh();}
+async function navigate(next:string){
+  if(next==='search'){
+    globalSearch.open();
+    return;
+  }
+  view=next;
+  closeTrash();
+  filter='all';
+  search='';
+  renderApp();
+  if(view==='kiosk')await loadDevices();
+  if(view==='projects')await loadEffort();
+  if(view==='settings')await loadNotifications();
+}
+
+function openWorkspaceWindow(destination:'notes'|'focus'){
+  const params=new URLSearchParams({view:destination});
+  if(destination==='notes'&&view==='notes'){
+    const selected=app.querySelector<HTMLButtonElement>('.note-row.chosen')?.dataset.id;
+    if(selected)params.set('note',selected);
+  }
+  window.open('/?'+params,'_blank','popup,noopener,width=1000,height=760');
+}
+
+async function runWorkspaceAction(action:string){
+  if(action==='command-palette')palette.open();
+  else if(action==='notes-window')openWorkspaceWindow('notes');
+  else if(action==='focus-window')openWorkspaceWindow('focus');
+  else await navigate(action);
+}
+
 async function openSearchResult(kind:string,id:string){
   if(kind!=='tasks'&&kind!=='events'&&kind!=='notes'&&kind!=='projects')return;
   if(!state[kind].some(item=>item.id===id))await refresh(false);
-  if(!authenticated||view!=='search')return;
+  if(!authenticated||!globalSearch.isOpen())return;
   if(!state[kind].some(item=>item.id===id))throw Error('項目が見つかりません。もう一度検索してください');
+  globalSearch.close();
   if(kind==='tasks'||kind==='events'){
     editor(kind,id);
     return;
@@ -386,19 +439,33 @@ async function openSearchResult(kind:string,id:string){
 }
 
 narrowScreen.addEventListener('change',syncSidebar);
+document.addEventListener('keydown',async event=>{
+  if(kioskMode||!authenticated||dialog.open||globalSearch.isOpen()||palette.isOpen())return;
+  const action=shortcuts.keydown(event);
+  if(!action)return;
+  try{await runWorkspaceAction(action);}
+  catch(error){flash(errorMessage(error),true);}
+});
 app.addEventListener('click',async event=>{
   if(kioskMode)return;
   const target=(event.target as HTMLElement).closest<HTMLButtonElement>('button');
   if(event.isTrusted&&target?.dataset.act!=='preview-timer-sound')void prepareTimerSound();
   if(!authenticated)return;
-  if(target?.dataset.act==='search-result'){
-    try{await openSearchResult(target.dataset.kind||'',target.dataset.id||'');}
-    catch(error){flash(errorMessage(error),true);}
-    return;
-  }
   if(target?.dataset.act==='preview-timer-sound'){
     const message=await previewTimerSound(target.dataset.id||'');
     if(message)flash(message,true);
+    return;
+  }
+  if(target?.dataset.act==='open-window'){
+    if(view==='notes'||view==='focus')openWorkspaceWindow(view);
+    return;
+  }
+  if(target?.dataset.act==='command-palette'){
+    palette.open();
+    return;
+  }
+  if(target?.dataset.act==='clear-shortcut'){
+    shortcuts.clear(target.dataset.id||'');
     return;
   }
   if(target?.id==='sidebar-toggle'){
@@ -422,14 +489,7 @@ app.addEventListener('change',event=>{
   }
 });
 document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement).closest<HTMLElement>('[data-act]');if(!el||!el.dataset.act)return;const a=el.dataset.act,id=el.dataset.id||'';try{if(a==='board-mode'){boardMode=!boardMode;filter='all';renderApp();}else if(a==='schedule-task'){editor('events','',today(),id);}else if(a==='rich-mode'){if(!vendor)throw Error('リッチエディタには npm ci と npm run build が必要です');if(!rich){const source=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;if(/```(?:mermaid|math)|\$/.test(source.value)&&!confirm('数式・図などの特殊なMarkdownは変換で書式が変わる可能性があります。続けますか？'))return;const host=dialog.querySelector<HTMLElement>('#rich-editor')!;host.hidden=false;rich=vendor.createEditor(host,source.value);dialog.querySelector<HTMLElement>('#source-editor')!.hidden=true;}}else if(a==='source-mode'){syncRich();}else if(a==='md-format'){syncRich();const el=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;const picked=el.value.slice(el.selectionStart,el.selectionEnd);const samples:Record<string,string>={bold:'**'+(picked||'太字')+'**',heading:'\n## '+(picked||'見出し')+'\n',table:'\n| 項目 | 内容 |\n| --- | --- |\n| A | B |\n',mermaid:'\n```mermaid\nflowchart TD\n  A[開始] --> B[完了]\n```\n',math:'$'+(picked||'E=mc^2')+'$'};el.setRangeText(samples[id],el.selectionStart,el.selectionEnd,'end');el.dispatchEvent(new Event('input',{bubbles:true}));el.focus();}else if(a==='open-note-history'){await showHistory(id);}else if(a==='note-history'){if(!confirm('未保存の本文変更は破棄して履歴を開きますか？'))return;await showHistory(id);}else if(a==='history-back'){dialog.close();editor('notes',id);}else if(a==='restore-note'){const [nid,rev,version]=id.split(':');if(confirm('この履歴を新しいバージョンとして復元しますか？')){await api(`/notes/${nid}/revisions/${rev}`,'POST',{version:Number(version)});dialog.close();await refresh();flash('復元しました');}}else if(a==='delete-attachment'){const [nid,aid]=id.split(':');if(confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')){await api(`/notes/${nid}/attachments/${aid}`,'DELETE');await loadAttachments(nid);}}else if(a==='nav'){
-  view=id;
-  closeTrash();
-  filter='all';
-  search='';
-  renderApp();
-  if(view==='kiosk')await loadDevices();
-  if(view==='projects')await loadEffort();
-  if(view==='settings')await loadNotifications();
+  await navigate(id);
 }else if(a==='project-select'){
   selectedProject=id;
   renderApp();
@@ -524,7 +584,14 @@ document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.tar
   effortPeriod=data.period==='month'?'month':'week';
   effortDate=data.date;
   await loadEffort();
-}else if(f.id==='device-form'){const d=await api<{code:string}>('/devices','POST',data);const el=document.querySelector('#pair-code');if(el)el.innerHTML=`<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;f.reset();await loadDevices();}else if(f.id==='timer-preferences'){await mutate('/timer/preferences','PUT',{...data,auto_start_break:data.auto_start_break==='on',auto_start_focus:data.auto_start_focus==='on'});flash('ポモドーロ設定を保存しました');}else if(f.id==='custom-timer'){await mutate('/timer/start','POST',{...data,mode:data.mode==='pomodoro'?'pomodoro':'single',kind:data.mode==='single-break'?'break':'focus'});timerStarted();}}catch(e){flash(errorMessage(e),true);}finally{delete f.dataset.pending;}});
+}else if(f.id==='device-form'){const d=await api<{code:string}>('/devices','POST',data);const el=document.querySelector('#pair-code');if(el)el.innerHTML=`<div class="pair"><span>登録コード（10分間有効）</span><strong>${esc(d.code)}</strong><p>別端末で /kiosk を開き、コードを入力してください。</p></div>`;f.reset();await loadDevices();}else if(f.id==='timer-preferences'){await mutate('/timer/preferences','PUT',{...data,auto_start_break:data.auto_start_break==='on',auto_start_focus:data.auto_start_focus==='on'});flash('ポモドーロ設定を保存しました');}else if(f.id==='custom-timer'){await mutate('/timer/start','POST',{...data,mode:data.mode==='pomodoro'?'pomodoro':'single',kind:data.mode==='single-break'?'break':'focus'});timerStarted();}
+}catch(e){
+  if(f.id==='login-form'&&!kioskMode){
+    const password=f.querySelector<HTMLInputElement>('input[name="credential"]');
+    if(password){password.value='';password.focus();}
+  }
+  flash(errorMessage(e),true);
+}finally{delete f.dataset.pending;}});
 document.addEventListener('toggle',ev=>{const details=ev.target as HTMLDetailsElement;if(details.isConnected&&details.matches('.calendar-tray'))calendarTrayOpen=details.open;},true);
 document.addEventListener('compositionend',ev=>{const el=ev.target as HTMLInputElement;if(el.id==='search')el.dispatchEvent(new Event('input',{bubbles:true}));});
 document.addEventListener('input',ev=>{const el=ev.target as HTMLInputElement;if(el.name!=='mode'&&el.form?.id==='custom-timer'&&Object.hasOwn(timerDraft,el.name))timerDraft[el.name as keyof typeof timerDraft]=el.value;if(el.id==='search'&&!(ev as InputEvent).isComposing){search=el.value;const pos=el.selectionStart;renderApp();const next=document.querySelector<HTMLInputElement>('#search');next?.focus();if(pos!==null)next?.setSelectionRange(pos,pos);}if(el.name==='content'){const p=document.querySelector('#md-preview');if(p){p.innerHTML=markdown(el.value);void vendor?.enhance(p);}}});

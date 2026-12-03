@@ -1,28 +1,34 @@
 import { api, errorMessage } from './api.js';
 import { esc } from './format.js';
 const labels = { tasks: 'タスク', events: '予定', notes: 'ノート', projects: 'プロジェクト' };
-export function workspaceSearch(host, active) {
+export function workspaceSearch(openResult) {
+    const host = document.createElement('dialog');
+    host.id = 'workspace-search';
+    host.setAttribute('aria-labelledby', 'workspace-search-title');
+    document.body.append(host);
     let query = '', kind = 'all', request = 0;
     let status = '';
     let result;
     function renderResults() {
         const hits = result?.results || [];
         return `<p role="status">${esc(status)}</p>${hits.length ? `<ul class="workspace-search-results">${hits.map(hit => `
-      <li><button type="button" class="secondary" data-act="search-result" data-kind="${hit.kind}" data-id="${esc(hit.id)}">
+      <li><button type="button" class="secondary" data-search-kind="${hit.kind}" data-id="${esc(hit.id)}">
         <strong>${esc(hit.title)}</strong><small>${labels[hit.kind]}</small>
         ${hit.excerpt ? `<span>${esc(hit.excerpt)}</span>` : ''}
       </button></li>`).join('')}</ul>` : ''}`;
     }
     function render() {
-        return `<section class="panel"><form id="workspace-search-form" class="workspace-search-form" role="search">
-      <label>検索語<input type="search" name="q" maxlength="120" required value="${esc(query)}"></label>
+        return `<div class="dialog-head"><h2 id="workspace-search-title">横断検索</h2>
+      <button type="button" class="ghost" data-search-close aria-label="閉じる">✕</button></div>
+      <div class="dialog-body"><form id="workspace-search-form" class="workspace-search-form" role="search">
+      <label>検索語<input type="search" name="q" maxlength="120" required autofocus value="${esc(query)}"></label>
       <label>種類<select name="kind"><option value="all">すべて</option>${Object.entries(labels).map(([key, label]) => `<option value="${key}"${key === kind ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
       <button class="primary">検索</button>
-    </form><div id="workspace-search-results">${renderResults()}</div></section>`;
+    </form><div id="workspace-search-results">${renderResults()}</div></div>`;
     }
     function draw() {
         const results = host.querySelector('#workspace-search-results');
-        if (active() && results)
+        if (host.open && results)
             results.innerHTML = renderResults();
     }
     function saveDraft(event) {
@@ -36,6 +42,20 @@ export function workspaceSearch(host, active) {
     }
     host.addEventListener('input', saveDraft);
     host.addEventListener('change', saveDraft);
+    host.addEventListener('click', async (event) => {
+        const button = event.target.closest('button');
+        if (event.target === host || button?.hasAttribute('data-search-close'))
+            host.close();
+        if (!button?.dataset.searchKind)
+            return;
+        try {
+            await openResult(button.dataset.searchKind, button.dataset.id || '');
+        }
+        catch (error) {
+            status = errorMessage(error);
+            draw();
+        }
+    });
     host.addEventListener('submit', async (event) => {
         const form = event.target;
         if (!(form instanceof HTMLFormElement) || form.id !== 'workspace-search-form')
@@ -64,7 +84,13 @@ export function workspaceSearch(host, active) {
         }
         draw();
     });
-    return { render, reset() {
+    return { open() {
+            if (host.open)
+                return;
+            host.innerHTML = render();
+            host.showModal();
+        }, isOpen: () => host.open, close: () => host.close(), reset() {
+            host.close();
             request++;
             query = '';
             kind = 'all';
