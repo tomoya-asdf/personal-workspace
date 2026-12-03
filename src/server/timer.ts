@@ -105,6 +105,12 @@ export async function advanceTimer(db:Queries,time=Date.now()):Promise<ActiveTim
 }
 
 export async function timer({db,req,res,p,m}:RequestContext) {
+  if(p==='/api/timer/completions'&&m==='GET'){
+    const time=Date.now();
+    const history=await db.all(`SELECT id,kind,break_type,ended_at FROM timer_sessions
+      WHERE status='completed' AND ended_at>=? AND ended_at<=? ORDER BY ended_at DESC`,[iso(time-20_000),iso(time)]);
+    return json(res,{history,server_now:iso(time)});
+  }
   if(p==='/api/timer/preferences'&&m==='GET')return json(res,await timerPreferences(db));
   if(p==='/api/timer/preferences'&&m==='PUT'){
     const input=await body(req);

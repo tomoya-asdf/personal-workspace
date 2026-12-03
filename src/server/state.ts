@@ -7,9 +7,13 @@ import { listTaskSeries } from './task-series.ts';
 import { advanceTimer, timerPreferences } from './timer.ts';
 import { now } from './security.ts';
 
-async function state(db:Queries,timer:ActiveTimer|null):Promise<WorkspaceState>{
+async function recordedFocusSeconds(db:Queries) {
   const [focus]=await db.all<{seconds:number|string}>(`SELECT COALESCE(SUM(elapsed_seconds),0) AS seconds FROM timer_sessions
     WHERE active_slot IS NULL AND kind='focus'`);
+  return Number(focus.seconds);
+}
+
+async function state(db:Queries,timer:ActiveTimer|null):Promise<WorkspaceState>{
   return {
     projects:await listProjects(db),
     task_series:await listTaskSeries(db),
@@ -18,7 +22,7 @@ async function state(db:Queries,timer:ActiveTimer|null):Promise<WorkspaceState>{
     notes:await db.all<Note>('SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY pinned DESC,updated_at DESC'),
     timer,
     timer_preferences:await timerPreferences(db),
-    recorded_focus_seconds:Number(focus.seconds),
+    recorded_focus_seconds:await recordedFocusSeconds(db),
     history:await db.all<TimerSession>(`SELECT t.*,c.rounds AS cycle_rounds FROM timer_sessions t LEFT JOIN timer_cycles c ON c.id=t.cycle_id
       WHERE t.active_slot IS NULL ORDER BY t.ended_at DESC LIMIT 500`),
     server_now:now(),
@@ -31,6 +35,7 @@ export async function stateRoutes({db,res,p,m}:RequestContext){
     }
     if(p==='/api/watch'&&m==='GET')return json(res,await db.transaction(async tx=>({
       timer:await advanceTimer(tx),server_now:now(),
+      recorded_focus_seconds:await recordedFocusSeconds(tx),
       tasks:await tx.all("SELECT id,title,due_date,status FROM tasks WHERE status<>'done' AND due_date IS NOT NULL"),
       events:await tx.all('SELECT id,title,start_at,end_at,all_day,repeat_rule,repeat_until FROM events'),
       history:await tx.all(`SELECT t.id,t.task_title,t.kind,t.status,t.ended_at,t.cycle_round,c.rounds AS cycle_rounds

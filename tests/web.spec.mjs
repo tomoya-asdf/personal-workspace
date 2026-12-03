@@ -4,6 +4,138 @@ import { createECDH, randomBytes } from 'node:crypto';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+test('collapses the sidebar without discarding the open view and remembers it on reload', async ({page}) => {
+  await page.goto('/');
+  await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const sidebar=page.getByRole('navigation',{name:'メインメニュー'});
+  await expect(sidebar).toBeVisible();
+  await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
+  const search=page.getByRole('textbox',{name:'検索'});
+  await search.fill('入力中の検索');
+  await page.getByRole('button',{name:'メニューを収納'}).click();
+  await expect(sidebar).toBeHidden();
+  await expect(search).toHaveValue('入力中の検索');
+  await expect(page.locator('.shell')).toHaveClass(/sidebar-collapsed/);
+  await page.reload();
+  await expect(page.getByRole('button',{name:'メニューを開く'})).toHaveAttribute('aria-expanded','false');
+  await page.getByRole('button',{name:'メニューを開く'}).click();
+  await expect(sidebar).toBeVisible();
+  await sidebar.getByRole('button',{name:'設定',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'設定',exact:true})).toBeVisible();
+  await page.setViewportSize({width:390,height:844});
+  await page.evaluate(()=>localStorage.removeItem('workspace.sidebar'));
+  await page.reload();
+  await expect(page.getByRole('button',{name:'メニューを開く'})).toBeVisible();
+  await page.getByRole('button',{name:'メニューを開く'}).click();
+  await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+});
+
+test('orders filtered notes while keeping pinned notes at the top', async ({page}) => {
+  await page.goto('/');
+  await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const notesButton=page.locator('.nav [data-id=notes]');
+  await expect(notesButton).toBeVisible();
+  for(const [letter,pinned] of [['B',false],['A',false],['Z',true]]){
+    const response=await page.request.post('/api/notes',{headers:{'X-Workspace':'1'},data:{title:'順序の確認 '+letter,pinned}});
+    expect(response.ok()).toBeTruthy();
+  }
+  await page.locator('[data-act=refresh]').click();
+  await notesButton.click();
+  await page.getByRole('textbox',{name:'検索'}).fill('順序の確認');
+  const sort=page.getByRole('combobox',{name:'並び順'});
+  await sort.selectOption('title');
+  await expect(page.locator('#note-list .note-row strong')).toHaveText(['★ 順序の確認 Z','順序の確認 A','順序の確認 B']);
+  await page.reload();
+  await notesButton.click();
+  await expect(sort).toHaveValue('title');
+});
+
+test('saves phase-specific sounds and plays a newly completed phase once', async ({page}) => {
+  await page.addInitScript(()=>{
+    window.played=[];
+    window.AudioContext=class {
+      state='running'; currentTime=0; destination={};
+      async resume(){}
+      createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){}};}
+      createOscillator(){return {frequency:{},connect(node){return node;},start(){window.played.push(this.frequency.value);},stop(){},disconnect(){}};}
+    };
+  });
+  await page.goto('/?view=settings');
+  await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  await page.getByRole('combobox',{name:'集中終了',exact:true}).selectOption('bell');
+  await page.getByRole('combobox',{name:'長休憩の終了',exact:true}).selectOption('chime');
+  await expect(page.getByRole('combobox',{name:'短休憩・単発休憩の終了',exact:true})).toHaveValue('off');
+  await page.reload();
+  await expect(page.getByRole('combobox',{name:'長休憩の終了',exact:true})).toHaveValue('chime');
+  await page.getByRole('button',{name:'集中終了の音を試聴'}).click();
+  await expect.poll(()=>page.evaluate(()=>window.played)).toEqual([880,660]);
+  const ended_at=new Date().toISOString();
+  await page.route('**/api/timer/completions',route=>route.fulfill({json:{
+    history:[{id:'test-long-break',kind:'break',break_type:'long',ended_at}],server_now:new Date().toISOString(),
+  }}));
+  await page.locator('#timer-preferences [name=focus_minutes]').focus();
+  await expect.poll(()=>page.evaluate(()=>window.played)).toEqual([880,660,523.25,659.25,783.99]);
+  await page.waitForResponse(response=>new URL(response.url()).pathname==='/api/timer/completions');
+  await expect.poll(()=>page.evaluate(()=>window.played.length)).toBe(5);
+});
+
+test('plays the configured start and clock tick sounds only while the timer runs', async ({page}) => {
+  await page.addInitScript(()=>{
+    localStorage.setItem('workspace.timer-sound.start','bell');
+    localStorage.setItem('workspace.timer-sound.tick','clock');
+    window.played=[];
+    window.AudioContext=class {
+      state='running'; currentTime=0; destination={};
+      async resume(){}
+      createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){}};}
+      createOscillator(){return {frequency:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(node){return node;},
+        start(){window.played.push(this.type==='triangle'?'tick':this.frequency.value);},stop(){},disconnect(){}};}
+    };
+  });
+  await page.goto('/?view=focus');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  await page.getByRole('button',{name:'ポモドーロを開始'}).click();
+  await expect.poll(()=>page.evaluate(()=>window.played.slice(0,3))).toEqual([880,660,'tick']);
+  await page.getByRole('button',{name:'一時停止',exact:true}).click();
+  await expect(page.getByRole('button',{name:'再開',exact:true})).toBeVisible();
+  const tickCount=await page.evaluate(()=>window.played.length);
+  await page.waitForTimeout(1250);
+  expect(await page.evaluate(()=>window.played.length)).toBe(tickCount);
+  await page.getByRole('button',{name:'途中終了',exact:true}).click();
+});
+
+test('searches across views, filters results and opens a matching note', async ({page}) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+  for(const [collection,data] of [
+    ['tasks',{title:'横断テスト作業'}],
+    ['notes',{title:'検索で開くノート',content:'本文の横断テスト'}],
+  ]){
+    const response=await page.request.post('/api/'+collection,{headers:{'X-Workspace':'1'},data});
+    expect(response.status()).toBe(201);
+  }
+  await page.getByRole('button',{name:'横断検索',exact:true}).click();
+  await page.getByRole('searchbox',{name:'検索語'}).fill('横断テスト');
+  const search=page.getByRole('button',{name:'検索',exact:true});
+  await search.click();
+  const result=page.locator('#workspace-search-results');
+  await expect(result.getByRole('status')).toHaveText('2件');
+  await expect(result.getByRole('button',{name:/横断テスト作業/})).toBeVisible();
+  await page.getByRole('combobox',{name:'種類'}).selectOption('notes');
+  await search.click();
+  await expect(result.getByRole('status')).toHaveText('1件');
+  await result.getByRole('button',{name:/検索で開くノート/}).click();
+  await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+  await expect(page.locator('.note-row.chosen')).toContainText('検索で開くノート');
+});
+
 test('uses one timer screen for Pomodoro and single sessions', async ({ page }) => {
   await page.goto('/?view=focus');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');

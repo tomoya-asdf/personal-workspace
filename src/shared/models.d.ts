@@ -3,6 +3,9 @@ export type Priority = 'low' | 'normal' | 'high';
 export type EventColor = 'blue' | 'green' | 'purple' | 'orange' | 'red';
 export type RepeatRule = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type Flag = 0 | 1;
+export type SearchKind = 'tasks' | 'events' | 'notes' | 'projects';
+export type SearchHit = {kind:SearchKind;id:string;title:string;excerpt:string;updated_at:string};
+export type SearchResponse = {results:SearchHit[];has_more:boolean};
 
 interface RecordDates {
   id: string;

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Db } from './connection.ts';
+import { externalBackup } from './external-backup.ts';
 
 function readInteger(name:string, fallback:number, min:number, max:number) {
   const value=process.env[name];
@@ -17,6 +18,7 @@ export function startBackups(db:Db) {
   const hours=readInteger('BACKUP_INTERVAL_HOURS',24,0,168);
   const retention=readInteger('BACKUP_RETENTION',7,1,365);
   if(hours===0)return async()=>{};
+  const upload=externalBackup();
   const interval=hours*60*60*1000;
   const directory=process.env.BACKUP_DIR||'backups';
   const extension=db.driver==='sqlite'?'sqlite':'dump';
@@ -25,13 +27,7 @@ export function startBackups(db:Db) {
     .filter(entry=>entry.isFile()&&namePattern.test(entry.name))
     .map(entry=>entry.name).sort().reverse();
 
-  async function backupIfDue() {
-    await mkdir(directory,{recursive:true,mode:0o700});
-    const now=new Date();
-    const cutoff=new Date(now.getTime()-interval).toISOString().replace(/[-:.]/g,'');
-    const [latest]=await completed();
-    if(latest&&namePattern.exec(latest)![1]>cutoff)return;
-
+  async function snapshot(now:Date) {
     const staging=await mkdtemp(join(directory,'.backup-'));
     const partial=join(staging,'snapshot');
     const name=`workspace-${now.toISOString().replace(/[-:.]/g,'')}-${randomUUID()}.${extension}`;
@@ -46,7 +42,19 @@ export function startBackups(db:Db) {
       });
       await rmdir(staging);
     }
-    for(const old of (await completed()).slice(retention)){
+  }
+
+  async function backupIfDue() {
+    await mkdir(directory,{recursive:true,mode:0o700});
+    const now=new Date();
+    const cutoff=new Date(now.getTime()-interval).toISOString().replace(/[-:.]/g,'');
+    let files=await completed();
+    if(!files[0]||namePattern.exec(files[0])![1]<=cutoff){
+      await snapshot(now);
+      files=await completed();
+    }
+    if(upload)await upload(directory,files);
+    for(const old of files.slice(retention)){
       await unlink(join(directory,old)).catch((error:NodeJS.ErrnoException)=>{
         if(error.code!=='ENOENT')throw error;
       });

@@ -1,6 +1,8 @@
 # REST API
 
-管理 API は `ws_session`、Kiosk API は `ws_kiosk` Cookie を使います。変更には `X-Workspace: 1`、JSON 本文には `Content-Type: application/json` を付けます。応答型は [共有モデル](../src/shared/models.d.ts) を参照してください。
+OpenAPI 3.1 仕様は起動中の `GET /openapi.json` で取得できます。応答の型は [共有モデル](../src/shared/models.d.ts) も参照してください。
+
+管理 API は `ws_session`、Kiosk API は `ws_kiosk` Cookie を使います。変更リクエストには `X-Workspace: 1` を付けます。ブラウザの更新は `APP_ORIGIN` と照合します。管理セッションは最長14日間で、7日間使わないと失効します。ログインと端末登録の試行制限は再起動後も有効です。
 
 ## 認証とデータ
 
@@ -9,6 +11,7 @@
 | `GET /health` | DB 疎通とバージョン。認証不要 |
 | `POST /api/login` / `POST /api/logout` | `{password}` で14日間の管理 Cookie を発行。ログアウト時は任意の `push_endpoint` の登録も削除 |
 | `GET /api/state` / `GET /api/watch` / `GET /api/export` | 通常データ、CLI 監視用データ、JSON 出力（`personal-workspace/2`）。ゴミ箱は除外 |
+| `GET /api/search?q=…&kind=all` | タイトル・本文・分類を横断検索。種類は `tasks`、`events`、`notes`、`projects` でも指定可。最大40件。ゴミ箱は除外 |
 | `POST /api/{tasks,events,notes}` / `PUT /api/{tasks,events,notes}/:id` | 作成は201 `{id}`。更新は200 `{ok:true}`、ノートは現在の `version` が必要 |
 | `DELETE /api/{tasks,events,notes}/:id` | タスク・予定は削除、ノートはゴミ箱へ移動 |
 | `GET /api/notes/trash` / `POST /api/notes/:id/restore` / `DELETE /api/notes/:id/trash` | ゴミ箱一覧、復元、完全削除 |
@@ -35,6 +38,7 @@
 | `POST /api/timer/start` | `{mode?, minutes?, kind?, task_id?, project_id?, break_minutes?, rounds?}` → フェーズ |
 | `POST /api/timer/action` | `{id, action, revision?}` → 次の状態。終了は `null` |
 | `GET /api/timer/preferences` / `PUT /api/timer/preferences` | 共有設定の取得・部分更新 |
+| `GET /api/timer/completions` | 過去20秒間の完了フェーズと `server_now`。終了音の同期用 |
 | `GET /api/notifications` / `PUT /api/notifications` | `{public_key, preferences, devices}` の取得、`{preferences}` の更新。無効時の公開鍵は `null` |
 | `POST /api/notifications/devices` | `{name, public_key, subscription}` → `{id}`。購読は `PushSubscription.toJSON()`。同じURLは更新 |
 | `PUT /api/notifications/devices/:id` / `DELETE /api/notifications/devices/:id` | `{name?, enabled?, preferences?}` の更新、端末とキューの削除 |

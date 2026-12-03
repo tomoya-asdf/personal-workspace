@@ -4,10 +4,13 @@ import { api, ApiError, errorMessage, upload } from './api.js';
 import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
 import { download, exportIcs } from './export.js';
 import { markdown } from './notes/markdown.js';
-import { folderPath, inFolder, renderNotes, renderTrash } from './notes/view.js';
+import { folderPath, inFolder, noteSortLabels, renderNotes, renderTrash } from './notes/view.js';
 import { projectForm, projectPicker, renderProjects } from './project-view.js';
 import { checklistRow, seriesForm, seriesHistory, seriesPanel, taskPlanningFields, taskPlanningInput } from './task-planning.js';
 import { clearNotifications, initializePwa, loadNotifications, logoutPush, renderNotifications } from './pwa.js';
+import { readPreference, savePreference } from './preferences.js';
+import { workspaceSearch } from './search.js';
+import { playCompletedTimer, pollCompletedTimers, prepareTimerSound, previewTimerSound, renderTimerSounds, resetTimerSounds, setTimerSound, updateTimerSound } from './timer-sounds.js';
 const emptyState = () => ({ projects: [], task_series: [], tasks: [], events: [], notes: [], timer: null, history: [], server_now: '', recorded_focus_seconds: 0,
     timer_preferences: { focus_minutes: 25, short_break_minutes: 5, long_break_minutes: 15, auto_start_break: true, auto_start_focus: false } });
 const todayInTokyo = () => new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
@@ -18,6 +21,11 @@ let report = null;
 let effortRequest = 0;
 const app = document.querySelector('#app'), dialog = document.querySelector('#editor'), toast = document.querySelector('#toast');
 const kioskMode = location.pathname === '/kiosk';
+const narrowScreen = matchMedia('(max-width:650px)');
+let sidebarPreference = readPreference('sidebar');
+const sidebarCollapsed = () => sidebarPreference === null ? narrowScreen.matches : sidebarPreference === 'collapsed';
+const savedSort = readPreference('note-sort');
+let noteSort = savedSort && Object.hasOwn(noteSortLabels, savedSort) ? savedSort : 'updated-new';
 const linkedNote = kioskMode ? '' : new URLSearchParams(location.search).get('note') || '';
 function linkedView(path) {
     const view = new URL(path, location.origin).searchParams.get('view');
@@ -33,14 +41,15 @@ let dragging = false;
 let boardMode = false;
 let calendarTrayOpen = true;
 let state = emptyState(), view = linkedNote ? 'notes' : linkedView(location.href), selectedDate = new Date(), filter = 'all', search = '', devices = [], noteId = '', timerOffset = 0, authenticated = false, busy = false, lastSync = 0, toastTimer = 0, requestSeq = 0;
+const globalSearch = workspaceSearch(app, () => authenticated && view === 'search');
 let timerSyncAt = 0, syncFailed = false;
 const defaultTimerDraft = () => ({ mode: 'pomodoro', minutes: '', break_minutes: '', project_id: '', task_id: '' });
 const phases = { 'focus': '集中', 'short-break': '短休憩', 'long-break': '長休憩', 'single-break': '休憩' };
 let timerDraft = defaultTimerDraft();
 const statusNames = { todo: '未着手', doing: '進行中', done: '完了' };
 const priorityNames = { low: '低', normal: '普通', high: '高' };
-const names = { home: 'ホーム', projects: 'プロジェクト', calendar: 'カレンダー', tasks: 'タスク', notes: 'ノート', focus: '集中タイマー', kiosk: 'Kiosk端末', settings: '設定' };
-const glyph = { home: '⌂', projects: '◫', calendar: '▦', tasks: '☑', notes: '▤', focus: '◷', kiosk: '▣', settings: '⚙' };
+const names = { home: 'ホーム', projects: 'プロジェクト', calendar: 'カレンダー', tasks: 'タスク', notes: 'ノート', search: '横断検索', focus: '集中タイマー', kiosk: 'Kiosk端末', settings: '設定' };
+const glyph = { home: '⌂', projects: '◫', calendar: '▦', tasks: '☑', notes: '▤', search: '⌕', focus: '◷', kiosk: '▣', settings: '⚙' };
 const colorClass = (v) => ['blue', 'green', 'purple', 'orange', 'red'].includes(v) ? v : 'blue';
 const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const duration = (s) => `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
@@ -68,6 +77,8 @@ let version = '';
 function logoutView() {
     requestSeq++;
     clearNotifications();
+    resetTimerSounds();
+    globalSearch.reset();
     timerDraft = defaultTimerDraft();
     authenticated = false;
     kioskState = null;
@@ -105,6 +116,10 @@ async function refresh(render = true) {
         if (seq !== requestSeq)
             return;
         const firstLogin = !authenticated;
+        if (firstLogin)
+            resetTimerSounds(next.server_now);
+        else
+            playCompletedTimer(next.history, next.server_now);
         const changed = !render && (firstLogin || day(new Date(state.server_now)) !== day(new Date(next.server_now))
             || JSON.stringify([state.tasks, state.events, state.notes, state.history, state.projects, state.task_series, state.timer_preferences, state.timer?.id, state.timer?.revision])
                 !== JSON.stringify([next.tasks, next.events, next.notes, next.history, next.projects, next.task_series, next.timer_preferences, next.timer?.id, next.timer?.revision]));
@@ -162,13 +177,46 @@ async function loadEffort() {
     if (!dialog.open)
         renderApp();
 }
-function renderApp() { if (!authenticated)
-    return; if (kioskMode) {
-    renderKiosk();
+function syncSidebar() {
+    const sidebar = app.querySelector('#workspace-sidebar');
+    const toggle = app.querySelector('#sidebar-toggle');
+    if (!sidebar || !toggle)
+        return;
+    const collapsed = sidebarCollapsed();
+    const label = collapsed ? 'メニューを開く' : 'メニューを収納';
+    sidebar.hidden = collapsed;
+    sidebar.parentElement?.classList.toggle('sidebar-collapsed', collapsed);
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-label', label);
+    toggle.title = label;
+}
+function renderApp() {
+    if (!authenticated)
+        return;
+    if (kioskMode) {
+        renderKiosk();
+        void vendor?.enhance(app);
+        return;
+    }
+    const pages = {
+        home, projects: () => renderProjects(state, selectedProject, report, effortPeriod, effortDate), calendar, tasks,
+        notes: () => trashedNotes ? renderTrash(trashedNotes) : renderNotes({ notes: state.notes, tasks: state.tasks, search, noteId, noteFolder, missingNote, expandedFolders, sort: noteSort }),
+        search: globalSearch.render, focus, kiosk: devicePage, settings,
+    };
+    app.innerHTML = `<div class="shell"><aside id="workspace-sidebar" class="sidebar">
+    <div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div>
+    <nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k => `<button class="nav-item ${view === k ? 'selected' : ''}" ${view === k ? 'aria-current="page"' : ''} data-act="nav" data-id="${k}"><span aria-hidden="true">${glyph[k]}</span>${names[k]}</button>`).join('')}</nav>
+    <div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div>
+    </aside><main class="main"><header class="topbar">
+    <div class="page-heading"><button type="button" id="sidebar-toggle" aria-controls="workspace-sidebar"><span aria-hidden="true">☰</span></button><h1>${names[view]}</h1></div>
+    <div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div>
+    </header>${pages[view]()}</main></div>`;
+    syncSidebar();
+    updateClock();
+    if (view === 'settings')
+        renderNotifications();
     void vendor?.enhance(app);
-    return;
-} const pages = { home: home, projects: () => renderProjects(state, selectedProject, report, effortPeriod, effortDate), calendar: calendar, tasks: tasks, notes: () => trashedNotes ? renderTrash(trashedNotes) : renderNotes({ notes: state.notes, tasks: state.tasks, search, noteId, noteFolder, missingNote, expandedFolders }), focus: focus, kiosk: devicePage, settings: settings }; app.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">W</span><div>Personal Workspace</div></div><nav class="nav" aria-label="メインメニュー">${Object.keys(names).map(k => `<button class="nav-item ${view === k ? 'selected' : ''}" ${view === k ? 'aria-current="page"' : ''} data-act="nav" data-id="${k}"><span>${glyph[k]}</span>${names[k]}</button>`).join('')}</nav><div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div></aside><main class="main"><header class="topbar"><div><h1>${names[view]}</h1></div><div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })}</span><button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div></header>${pages[view]()}</main></div>`; updateClock(); if (view === 'settings')
-    renderNotifications(); void vendor?.enhance(app); }
+}
 function categoryOptions(records) {
     return [...new Set(records.map(r => String(r.category ?? '')).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ja'));
 }
@@ -297,7 +345,7 @@ function settings() {
     ${field('長休憩（分）', 'long_break_minutes', prefs.long_break_minutes, 'number', 'min="1" max="60" required')}
     <div class="timer-preference-checks">${check('休憩を自動開始', 'auto_start_break', prefs.auto_start_break)}${check('集中を自動開始', 'auto_start_focus', prefs.auto_start_focus)}</div>
     <button class="primary">タイマー設定を保存</button></form></section>`;
-    return `${timerSettings}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート', 'export', '', 'primary')}${button('カレンダー ICS', 'export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version ? ' v' + esc(version) : ''}</p><div class="mobile-logout">${button('ログアウト', 'logout')}</div></section>`;
+    return `${timerSettings}${renderTimerSounds()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート', 'export', '', 'primary')}${button('カレンダー ICS', 'export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version ? ' v' + esc(version) : ''}</p><div class="mobile-logout">${button('ログアウト', 'logout')}</div></section>`;
 }
 function kioskMonth(events) { const d = new Date(), first = new Date(d.getFullYear(), d.getMonth(), 1), last = new Date(d.getFullYear(), d.getMonth() + 1, 0); let cells = ['日', '月', '火', '水', '木', '金', '土'].map(x => `<span class="mini-week">${x}</span>`).join(''); for (let i = 0; i < first.getDay(); i++)
     cells += '<span></span>'; for (let i = 1; i <= last.getDate(); i++) {
@@ -322,12 +370,16 @@ function updateClock() {
     if (timerSync)
         timerSync.hidden = !stale;
     const timer = state.timer, el = document.querySelector('#timer-value');
-    if (!timer || !el)
+    if (!timer) {
+        updateTimerSound(null, 0, 0);
         return;
+    }
     const running = timer.status === 'running' && timer.segment_started_at ? Math.max(0, time + timerOffset - Date.parse(timer.segment_started_at)) : 0;
     const spent = Math.min(timer.duration_seconds, Math.floor(((timer.elapsed_milliseconds ?? timer.elapsed_seconds * 1000) + running) / 1000));
     const remaining = timer.duration_seconds - spent;
-    el.textContent = fmt(remaining);
+    updateTimerSound(timer, remaining, time + timerOffset);
+    if (el)
+        el.textContent = fmt(remaining);
     const progress = document.querySelector('#phase-progress');
     if (progress)
         progress.value = spent;
@@ -387,6 +439,79 @@ function editor(table, id = '', date = '', task = '', defaultProject = '') {
     }
 }
 async function mutate(path, method, data) { await api(path, method, data); await refresh(); }
+async function openSearchResult(kind, id) {
+    if (kind !== 'tasks' && kind !== 'events' && kind !== 'notes' && kind !== 'projects')
+        return;
+    if (!state[kind].some(item => item.id === id))
+        await refresh(false);
+    if (!authenticated || view !== 'search')
+        return;
+    if (!state[kind].some(item => item.id === id))
+        throw Error('項目が見つかりません。もう一度検索してください');
+    if (kind === 'tasks' || kind === 'events') {
+        editor(kind, id);
+        return;
+    }
+    view = kind;
+    if (kind === 'notes') {
+        closeTrash();
+        noteId = id;
+        noteFolder = null;
+        missingNote = false;
+        search = '';
+    }
+    else {
+        selectedProject = id;
+    }
+    renderApp();
+    if (kind === 'projects')
+        await loadEffort();
+}
+narrowScreen.addEventListener('change', syncSidebar);
+app.addEventListener('click', async (event) => {
+    if (kioskMode)
+        return;
+    const target = event.target.closest('button');
+    if (event.isTrusted && target?.dataset.act !== 'preview-timer-sound')
+        void prepareTimerSound();
+    if (!authenticated)
+        return;
+    if (target?.dataset.act === 'search-result') {
+        try {
+            await openSearchResult(target.dataset.kind || '', target.dataset.id || '');
+        }
+        catch (error) {
+            flash(errorMessage(error), true);
+        }
+        return;
+    }
+    if (target?.dataset.act === 'preview-timer-sound') {
+        const message = await previewTimerSound(target.dataset.id || '');
+        if (message)
+            flash(message, true);
+        return;
+    }
+    if (target?.id === 'sidebar-toggle') {
+        sidebarPreference = sidebarCollapsed() ? 'expanded' : 'collapsed';
+        savePreference('sidebar', sidebarPreference);
+        syncSidebar();
+        if (!sidebarCollapsed())
+            app.querySelector('#workspace-sidebar [aria-current="page"]')?.focus({ preventScroll: true });
+    }
+});
+app.addEventListener('change', event => {
+    const element = event.target;
+    if (element.name === 'note-sort' && Object.hasOwn(noteSortLabels, element.value)) {
+        noteSort = element.value;
+        savePreference('note-sort', noteSort);
+        renderApp();
+        app.querySelector('[name="note-sort"]')?.focus();
+    }
+    if (element.dataset.timerSound) {
+        setTimerSound(element.dataset.timerSound, element.value);
+        void prepareTimerSound();
+    }
+});
 document.addEventListener('click', async (ev) => {
     const el = ev.target.closest('[data-act]');
     if (!el || !el.dataset.act)
@@ -687,7 +812,7 @@ document.addEventListener('click', async (ev) => {
 document.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const f = ev.target;
-    if (f.closest('#push-settings') || f.dataset.pending)
+    if (f.closest('#push-settings') || f.id === 'workspace-search-form' || f.dataset.pending)
         return;
     f.dataset.pending = '1';
     try {
@@ -864,6 +989,9 @@ else
 window.addEventListener('offline', updateClock);
 document.addEventListener('visibilitychange', () => { if (authenticated && !document.hidden)
     void refresh(false); });
+if (!kioskMode)
+    setInterval(() => { if (authenticated)
+        void pollCompletedTimers(); }, 3000);
 void loadVendor().then(ok => { if (ok) {
     const link = document.createElement('link');
     link.rel = 'stylesheet';

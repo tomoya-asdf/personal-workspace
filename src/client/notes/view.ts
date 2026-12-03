@@ -10,6 +10,17 @@ interface NotesView {
   noteFolder: string | null;
   missingNote: boolean;
   expandedFolders: Set<string>;
+  sort: NoteSort;
+}
+
+export const noteSortLabels = {'updated-new':'更新が新しい順','updated-old':'更新が古い順','created-new':'作成が新しい順','title':'タイトル順'} as const;
+export type NoteSort = keyof typeof noteSortLabels;
+
+function orderedNotes(a:Note,b:Note,sort:NoteSort) {
+  const difference=sort==='title'?a.title.localeCompare(b.title,'ja'):
+    sort==='created-new'?b.created_at.localeCompare(a.created_at):
+      sort==='updated-old'?a.updated_at.localeCompare(b.updated_at):b.updated_at.localeCompare(a.updated_at);
+  return Number(b.pinned)-Number(a.pinned)||difference||a.id.localeCompare(b.id);
 }
 
 export function folderPath(folder:string){return folder.split('/').filter(Boolean).join('/');}
@@ -55,19 +66,22 @@ export function renderTrash(trash:TrashedNote[]){
   return `<section class="panel"><div class="panel-head"><h2>ゴミ箱</h2>${button('ノートに戻る','close-trash')}</div>
     ${rows.join('')||empty('ゴミ箱は空です')}</section>`;
 }
-export function renderNotes({notes,tasks,search,noteId,noteFolder,missingNote,expandedFolders}:NotesView){
+export function renderNotes({notes,tasks,search,noteId,noteFolder,missingNote,expandedFolders,sort}:NotesView){
   const query=search.toLowerCase();
   const list=notes.filter(n=>{
     const path=folderPath(n.folder||'');
     return (noteFolder===null||inFolder(path,noteFolder))
       && `${n.title} ${n.content} ${n.folder} ${n.tags}`.toLowerCase().includes(query);
-  });
+  }).sort((a,b)=>orderedNotes(a,b,sort));
   const n=missingNote?undefined:list.find(item=>item.id===noteId)||list[0];
   return `<div class="notes-layout">
     <section class="panel note-list">
       <div class="panel-head"><h2>フォルダ</h2><div class="row">${button('ゴミ箱','open-trash')}${button('＋ ノート追加','new-note','','primary')}</div></div>
       ${noteTree(notes,noteFolder,expandedFolders)}
       <label>検索<input id="search" class="search" value="${esc(search)}" placeholder="この一覧から検索"></label>
+      <label class="note-sort">並び順<select name="note-sort">
+        ${Object.entries(noteSortLabels).map(([value,label])=>`<option value="${value}" ${sort===value?'selected':''}>${label}</option>`).join('')}
+      </select></label>
       <div id="note-list">${list.map(item=>`<button class="note-row ${n?.id===item.id?'chosen':''}" data-act="select-note" data-id="${esc(item.id)}" aria-pressed="${n?.id===item.id}"><strong>${item.pinned?'★ ':''}${esc(item.title)}</strong><small>${esc(item.folder||'未分類')}${item.tags?' ・ '+esc(item.tags):''}</small></button>`).join('')||empty('該当するノートはありません')}</div>
     </section>
     <section class="panel note-content">${n?`<div class="panel-head"><div><p class="eyebrow">${esc(n.folder||'未分類')}</p><h2>${esc(n.title)}</h2></div><div class="row">${button('履歴','open-note-history',n.id)}${button('MD出力','export-note',n.id)}${button('編集','edit-note',n.id,'primary')}</div></div>

@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
-import { createECDH, randomBytes, randomUUID } from 'node:crypto';
+import { createECDH, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { generateVapidKeys } from './generate-vapid.mjs';
 import { openDb } from '../src/db.ts';
 import { version } from '../src/version.ts';
@@ -37,7 +37,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
   process.env.DB_DRIVER=driver;
   process.env.SQLITE_PATH=sqlitePath;
   let proc; const base=`http://127.0.0.1:${port}`;
-  async function start(settings={}){proc=spawn(process.execPath,['--experimental-strip-types','src/server.ts'],{env:{...process.env,DB_DRIVER:driver,SQLITE_PATH:currentPath,APP_PASSWORD:'test-secret',PORT:String(port),HOST:'127.0.0.1',COOKIE_SECURE:'false',BACKUP_INTERVAL_HOURS:'0',...settings},stdio:['ignore','ignore','inherit']});for(let i=0;i<80;i++){try{if((await fetchFixture(base+'/health')).ok)return;}catch{}await delay(100);}throw Error('server did not start');}
+  async function start(settings={}){proc=spawn(process.execPath,['--experimental-strip-types','src/server.ts'],{env:{...process.env,DB_DRIVER:driver,SQLITE_PATH:currentPath,APP_PASSWORD:'test-secret',PORT:String(port),HOST:'127.0.0.1',COOKIE_SECURE:'false',APP_ORIGIN:base,BACKUP_INTERVAL_HOURS:'0',BACKUP_REMOTE_ENABLED:'false',BACKUP_REMOTE:'',BACKUP_RCLONE_CONFIG:'',...settings},stdio:['ignore','ignore','inherit']});for(let i=0;i<80;i++){try{if((await fetchFixture(base+'/health')).ok)return;}catch{}await delay(100);}throw Error('server did not start');}
   async function stop(){if(proc&&proc.exitCode===null){proc.kill('SIGTERM');await once(proc,'exit');}}
   let admin='',kiosk=''; async function req(path,method='GET',data,auth=admin,expect=200,header=true){const r=await fetchFixture(base+'/api'+path,{method,headers:{'Content-Type':'application/json',...(header?{'X-Workspace':'1'}:{}),...(auth?{cookie:auth}:{})},...(data!==undefined?{body:JSON.stringify(data)}:{})});const j=await r.json();assert.equal(r.status,expect,JSON.stringify(j));return {j,c:r.headers.get('set-cookie')?.split(';')[0]};}
   const firstSchema=`CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, priority TEXT NOT NULL, due_date TEXT, estimate_minutes INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL DEFAULT '', kiosk INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE events (id TEXT PRIMARY KEY,title TEXT NOT NULL,start_at TEXT NOT NULL,end_at TEXT NOT NULL,all_day INTEGER NOT NULL DEFAULT 0,color TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,kiosk INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL); INSERT INTO events(id,title,start_at,end_at,all_day,color,created_at,updated_at) VALUES ('abcdef00','旧版予定','2026-11-01','2026-11-02',1,'blue','2026-11-01','2026-11-01');
@@ -47,6 +47,27 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     try{for(const sql of firstSchema.split(';').filter(part=>part.trim()))await legacy.run(sql);}finally{await legacy.close();}
     await start();
     const health=await fetchFixture(base+'/health');assert.deepEqual(await health.json(),{ok:true,version});
+    const spec=await (await fetchFixture(base+'/openapi.json')).json();
+    assert.equal(spec.openapi,'3.1.1');
+    assert.equal(spec.info.version,version);
+    assert.deepEqual(spec.paths['/api/search'].get.security,[{adminSession:[]}]);
+    assert.deepEqual(spec.paths['/api/timer/action'].post.security,[{adminSession:[],mutationHeader:[]}]);
+    assert.equal(spec.paths['/api/notifications/devices/{id}/test'].post.responses[202].description,'Accepted');
+    const foreignOrigin=await fetchFixture(base+'/api/login',{method:'POST',headers:{
+      'Content-Type':'application/json','X-Workspace':'1',Origin:'https://different.example',
+    },body:JSON.stringify({password:'test-secret'})});
+    assert.equal(foreignOrigin.status,403);
+    const token=randomBytes(32).toString('base64url');
+    const key=createHmac('sha256','test-secret').update('workspace-session:').update(token).digest('hex');
+    const sessions=await openDb();
+    try{
+      await sessions.run('INSERT INTO sessions (token_hash,expires_at) VALUES (?,?)',
+        [key,new Date(Date.now()+86400_000).toISOString()]);
+      await req('/state','GET',undefined,'ws_session='+token);
+      assert.ok((await sessions.all('SELECT last_seen_at FROM sessions WHERE token_hash=?',[key]))[0].last_seen_at);
+      await sessions.run('UPDATE sessions SET last_seen_at=? WHERE token_hash=?',[new Date(Date.now()-8*86400_000).toISOString(),key]);
+      await req('/state','GET',undefined,'ws_session='+token,401);
+    }finally{await sessions.close();}
     assert.match((await fetchFixture(base+'/kiosk')).headers.get('content-security-policy'),/img-src data:;/);await req('/state','GET',undefined,'',401);await req('/login','POST',{password:'wrong'},'',401);await req('/login','POST',{password:'test-secret'},'',403,false);admin=(await req('/login','POST',{password:'test-secret'},'')).c;const migrated=(await req('/state')).j.events.find(e=>e.id==='abcdef00');assert.equal(migrated.title,'旧版予定');assert.equal(migrated.repeat_rule,'none');assert.equal(migrated.category,'');await req('/events/abcdef00','DELETE');
     const legacyNote=(await req('/state')).j.notes.find(n=>n.id==='abcdef01');
     assert.equal(legacyNote.content,'旧版本文');
@@ -104,6 +125,28 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await req(trashPath+'/revisions','GET',undefined,admin,404);
     await req(trashPath+'/attachments','GET',undefined,admin,404);
     assert.equal((await fetchFixture(base+attachment.url,{headers:{cookie:admin}})).status,404);
+    const find=kind=>'/search?'+new URLSearchParams({q:'横断100%_',kind});
+    const searchTask=(await req('/tasks','POST',{title:'横断100%_ タスク'},admin,201)).j.id;
+    const searchEvent=(await req('/events','POST',{...event,title:'検索対象',description:'横断100%_'},admin,201)).j.id;
+    const searchNote=(await req('/notes','POST',{title:'検索対象',tags:'横断100%_'},admin,201)).j.id;
+    const searchProject=(await req('/projects','POST',{name:'横断100%_ 案件'},admin,201)).j.id;
+    const similar=(await req('/notes','POST',{title:'横断100A1'},admin,201)).j.id;
+    assert.deepEqual(new Set((await req(find('all'))).j.results.map(hit=>hit.id)),
+      new Set([searchTask,searchEvent,searchNote,searchProject]));
+    assert.deepEqual((await req(find('events'))).j.results.map(hit=>hit.id),[searchEvent]);
+    await req(find('all'),'GET',undefined,displaySession,401);
+    await req(find('all'),'GET',undefined,'',401);
+    await req(find('unknown'),'GET',undefined,admin,400);
+    await req('/search?q=%20','GET',undefined,admin,400);
+    await req('/notes/'+searchNote,'DELETE');
+    assert.deepEqual((await req(find('notes'))).j,{results:[],has_more:false});
+    for(const id of [searchNote,similar]){
+      if(id===similar)await req('/notes/'+id,'DELETE');
+      await req('/notes/'+id+'/trash','DELETE');
+    }
+    await req('/tasks/'+searchTask,'DELETE');
+    await req('/events/'+searchEvent,'DELETE');
+    await req('/projects/'+searchProject,'DELETE');
     await stop();
     if(!postgres){
       const backupDir=join(dir,'backups');
@@ -137,7 +180,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');
@@ -341,6 +384,9 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await forceDeadline(long.id,121);
     const recovered=(await req('/state')).j;
     assert.equal(recovered.timer,null);
+    await req('/timer/completions','GET',undefined,'',401);
+    const sounds=(await req('/timer/completions')).j.history;
+    assert.equal(sounds.find(timer=>timer.id===long.id).break_type,'long');
     const phases=recovered.history.filter(row=>row.cycle_id===first.cycle_id)
       .sort((a,b)=>a.cycle_round-b.cycle_round||b.kind.localeCompare(a.kind));
     assert.deepEqual(phases.map(row=>[row.kind,row.cycle_round,row.elapsed_seconds]),[['focus',1,60],['break',1,60],['focus',2,60],['break',2,120]]);
@@ -384,6 +430,14 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     const codes=await Promise.all(Array.from({length:12},()=>fetchFixture(base+'/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Workspace':'1'},body:JSON.stringify({password:'wrong'})}).then(r=>r.status)));
     assert.equal(codes.filter(code=>code===401).length,10);
     assert.equal(codes.filter(code=>code===429).length,2);
+    await stop();
+    await start();
+    const limited=await fetchFixture(base+'/api/login',{method:'POST',headers:{
+      'Content-Type':'application/json','X-Workspace':'1',Origin:base,
+    },body:JSON.stringify({password:'test-secret'})});
+    assert.equal(limited.status,429);
+    assert.equal(limited.headers.get('retry-after'),'300');
+    await req('/state');
   }finally{
     await stop();
     if(scope){await scope.query('DROP SCHEMA '+schema+' CASCADE');await scope.end();}

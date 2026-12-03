@@ -124,7 +124,57 @@ jobs:
           test -s "$RUNNER_TEMP/test.dump"
           docker compose exec -T db createdb -U workspace restored_fixture
           docker compose exec -T db pg_restore -U workspace -d restored_fixture --exit-on-error < "$RUNNER_TEMP/test.dump"
-          test "$(docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -Atc 'SELECT max(version) FROM schema_migrations')" = 3
+          version_query='SELECT max(version) FROM schema_migrations'
+          live_version="$(docker compose exec -T db psql -U workspace -d workspace -v ON_ERROR_STOP=1 -Atc "$version_query")"
+          restored_version="$(docker compose exec -T db psql -U workspace -d restored_fixture -v ON_ERROR_STOP=1 -Atc "$version_query")"
+          test -n "$live_version"
+          test "$restored_version" = "$live_version"
+      - name: Copy a snapshot through an encrypted rclone remote
+        run: |
+          docker compose exec -T app sh -eu <<'SH'
+          test -s /etc/ssl/certs/ca-certificates.crt
+          cd "$(mktemp -d)"
+          umask 077
+          rclone config create fixture crypt remote "$PWD/remote" \
+            password "$(rclone obscure ci-backup-fixture-only)" --config "$PWD/rclone.conf" >/dev/null
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+          import { execFileSync } from 'node:child_process';
+          import { join } from 'node:path';
+          import { startBackups } from '/app/src/database/backup.ts';
+          const cwd=process.cwd(), source=join(cwd,'source'), config=join(cwd,'rclone.conf');
+          const input=(await readdir('/app/backups')).find(name=>name.endsWith('.dump'));
+          const snapshot=await readFile('/app/backups/'+input);
+          const old='workspace-20000101T000000000Z-00000000-0000-0000-0000-000000000000.dump';
+          await mkdir(source);
+          await writeFile(join(source,input),snapshot);
+          await writeFile(join(source,old),snapshot);
+          await writeFile(join(source,'manual.dump'),'must not be copied');
+          Object.assign(process.env,{BACKUP_DIR:source,BACKUP_INTERVAL_HOURS:'24',BACKUP_RETENTION:'2',
+            BACKUP_REMOTE:'fixture:backups',BACKUP_RCLONE_CONFIG:config});
+          const db={driver:'postgres',snapshot(){assert.fail('a fresh snapshot already exists');}};
+          delete process.env.BACKUP_REMOTE_ENABLED;
+          await startBackups(db)();
+          await assert.rejects(readdir(join(cwd,'remote')),{code:'ENOENT'});
+          Object.assign(process.env,{BACKUP_REMOTE_ENABLED:'true',BACKUP_RETENTION:'1',BACKUP_RCLONE_CONFIG:join(cwd,'missing.conf')});
+          const errors=[];
+          const log=console.error;
+          try{
+            console.error=(...args)=>errors.push(args.join(' '));
+            await startBackups(db)();
+          }finally{console.error=log;}
+          assert.match(errors[0],/External backup copy failed/);
+          assert.deepEqual((await readdir(source)).sort(),['manual.dump',old,input].sort());
+          process.env.BACKUP_RCLONE_CONFIG=config;
+          await startBackups(db)();
+          assert.deepEqual((await readdir(source)).sort(),['manual.dump',input].sort());
+          const copied=execFileSync('rclone',['lsf','fixture:backups','--config',config],{encoding:'utf8'}).trim().split('\n');
+          assert.deepEqual(copied.sort(),[old,input].sort());
+          const remote=execFileSync('rclone',['cat','fixture:backups/'+input,'--config',config]);
+          assert.deepEqual(remote,snapshot);
+          JS
+          SH
       - if: failure()
         run: docker compose logs --tail=50
       - if: always()

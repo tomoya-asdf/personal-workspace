@@ -250,8 +250,8 @@ pub(crate) fn menu(api: &Api) -> Result<()> {
             }
             Some(3) => {
                 if let Some(project) = choose(&state)? {
-                    crate::start_timer(api, None, "focus", Some(val(project, "id")))?;
-                    crate::timer(api)?;
+                    crate::timer::start_timer(api, None, "focus", Some(val(project, "id")))?;
+                    crate::timer::run(api)?;
                 }
             }
             Some(4) => {

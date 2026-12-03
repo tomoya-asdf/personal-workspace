@@ -15,7 +15,7 @@ RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune
 FROM node:24.22.3-trixie-slim
 WORKDIR /app
 ENV NODE_ENV=production
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client-17 \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates postgresql-client-17 rclone \
     && rm -rf /var/lib/apt/lists/* && install -d -m 0700 -o node -g node /app/backups
 COPY --from=build /app/package.json /app/LICENSE ./
 COPY --from=build /app/src ./src

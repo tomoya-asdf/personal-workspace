@@ -8,6 +8,7 @@ const files=new Set([
   '/assets/app.js','/assets/api.js','/assets/export.js','/assets/format.js',
   '/assets/recurrence.js','/assets/enhancements.js',
   '/assets/project-view.js','/assets/task-planning.js','/assets/pwa.js',
+  '/assets/preferences.js','/assets/timer-sounds.js','/assets/search.js',
   '/assets/notes/markdown.js','/assets/notes/view.js',
 ]);
 const types:Record<string,string>={

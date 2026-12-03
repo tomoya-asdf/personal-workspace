@@ -14,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration as Wait,
 };
 
@@ -23,6 +23,7 @@ mod network;
 mod notification;
 mod profile;
 mod projects;
+mod timer;
 mod ui;
 mod update;
 
@@ -93,6 +94,7 @@ struct Api {
     cookies: Arc<Jar>,
     origin_auth: Option<network::Credentials>,
     notices: ui::Notices,
+    timer_watch: Mutex<Option<timer::Snapshot>>,
 }
 impl Api {
     fn new(url: &str) -> Result<Self> {
@@ -123,6 +125,7 @@ impl Api {
             cookies,
             origin_auth,
             notices: ui::Notices::default(),
+            timer_watch: Mutex::new(None),
         })
     }
     fn set_session(&self, value: &str, attributes: &str) {
@@ -543,8 +546,8 @@ fn tasks(api: &Api) -> Result<()> {
                 if let Some(t) = choose_row("集中対象", rows(&s, "tasks"))? {
                     let task = Some(val(t, "id"));
                     match pick("集中タイマー", &["ポモドーロ", "単発の集中"])? {
-                        0 => start_pomodoro(api, task, None, &s["timer_preferences"])?,
-                        1 => start_timer(api, task, "focus", None)?,
+                        0 => timer::start_pomodoro(api, task, None, &s["timer_preferences"])?,
+                        1 => timer::start_timer(api, task, "focus", None)?,
                         _ => {}
                     }
                 }
@@ -881,188 +884,6 @@ fn notes(api: &Api) -> Result<()> {
         }
     }
 }
-fn start_timer(api: &Api, task: Option<&str>, kind: &str, project: Option<&str>) -> Result<()> {
-    let default = if kind == "focus" { "25" } else { "5" };
-    let minutes = input("分", default)?.parse::<u32>()?;
-    let t = api.post(
-        "timer/start",
-        json!({"minutes":minutes,"task_id":task,"kind":kind,"project_id":project}),
-    )?;
-    println!("タイマー開始: {}分 ({})", minutes, clean(val(&t, "id")));
-    Ok(())
-}
-fn start_pomodoro(
-    api: &Api,
-    task: Option<&str>,
-    project: Option<&str>,
-    prefs: &Value,
-) -> Result<()> {
-    let minutes = timer_minutes(prefs, "focus_minutes", "集中の分数", 25)?;
-    let break_minutes = timer_minutes(prefs, "short_break_minutes", "短休憩の分数", 5)?;
-    api.post(
-        "timer/start",
-        json!({"mode":"pomodoro","minutes":minutes,"break_minutes":break_minutes,
-            "task_id":task,"project_id":project}),
-    )?;
-    Ok(())
-}
-
-fn timer_minutes(prefs: &Value, key: &str, prompt: &str, fallback: u64) -> Result<u32> {
-    let value = prefs[key].as_u64().unwrap_or(fallback).to_string();
-    Ok(input(prompt, &value)?.parse()?)
-}
-
-fn configure_timer(api: &Api, prefs: &Value) -> Result<()> {
-    let focus = timer_minutes(prefs, "focus_minutes", "集中の分数", 25)?;
-    let short_break = timer_minutes(prefs, "short_break_minutes", "短休憩の分数", 5)?;
-    let long_break = timer_minutes(prefs, "long_break_minutes", "長休憩の分数", 15)?;
-    let auto_break = boolean(
-        "休憩を自動開始しますか",
-        prefs["auto_start_break"].as_bool().unwrap_or(true),
-    )?;
-    let auto_focus = boolean(
-        "集中を自動開始しますか",
-        prefs["auto_start_focus"].as_bool().unwrap_or(false),
-    )?;
-    api.put("timer/preferences", json!({"focus_minutes":focus,"short_break_minutes":short_break,
-        "long_break_minutes":long_break,"auto_start_break":auto_break,"auto_start_focus":auto_focus}))?;
-    Ok(())
-}
-
-fn phase_name(phase: &str) -> &str {
-    match phase {
-        "focus" => "集中",
-        "short-break" => "短休憩",
-        "long-break" => "長休憩",
-        "single-break" | "break" => "休憩",
-        _ => "サイクル終了",
-    }
-}
-
-fn timer_clock(seconds: u64) -> String {
-    format!("{:02}:{:02}", seconds / 60, seconds % 60)
-}
-
-fn timer_action(api: &Api, timer: &Value, action: &str) -> Result<()> {
-    let result = api.post(
-        "timer/action",
-        json!({"id":timer["id"],"revision":timer["revision"],"action":action}),
-    );
-    match result {
-        Err(error)
-            if error
-                .downcast_ref::<ApiStatus>()
-                .is_some_and(|status| status.0 == reqwest::StatusCode::CONFLICT) =>
-        {
-            api.notices
-                .show("タイマーの最新の状態を取得しました".into());
-            Ok(())
-        }
-        _ => result.map(|_| ()),
-    }
-}
-
-fn timer(api: &Api) -> Result<()> {
-    loop {
-        let s = api.state()?;
-        let t = &s["timer"];
-        let recorded = s["recorded_focus_seconds"].as_u64().unwrap_or_default();
-        if t.is_null() {
-            let items = [
-                ("ポモドーロ開始", "集中4回と休憩"),
-                ("単発の集中", "既定 25分"),
-                ("単発の休憩", "既定 5分"),
-                ("ポモドーロ設定", "集中・短休憩・長休憩と自動開始"),
-                ("メニューに戻る", ""),
-            ];
-            let detail = format!(
-                "集中タイマー / 待機中 / 累計集中時間 {}",
-                timer_clock(recorded)
-            );
-            match ui::page(&detail, &items, 0, &[], Some(&api.notices))? {
-                Some(0) => {
-                    let project = projects::select(&s, "")?;
-                    start_pomodoro(api, None, project.as_str(), &s["timer_preferences"])?;
-                }
-                Some(1) => {
-                    let project = projects::select(&s, "")?;
-                    start_timer(api, None, "focus", project.as_str())?;
-                }
-                Some(2) => start_timer(api, None, "break", None)?,
-                Some(3) => configure_timer(api, &s["timer_preferences"])?,
-                _ => return Ok(()),
-            }
-        } else {
-            let paused = val(t, "status") == "paused";
-            let waiting = t["awaiting_start"].as_u64() == Some(1);
-            let remaining = t["remaining_seconds"].as_u64().unwrap_or_default();
-            let phase = t["phase"].as_str().unwrap_or_else(|| val(t, "kind"));
-            let kind = phase_name(phase);
-            let duration = t["duration_seconds"].as_u64().unwrap_or_default();
-            let spent = duration.saturating_sub(remaining);
-            let active_focus = if val(t, "kind") == "focus" { spent } else { 0 };
-            let title = clean(val(t, "task_title"));
-            let project =
-                projects::label(&s, t).map_or_else(String::new, |name| format!("  {name}"));
-            let mode = match (t["cycle_round"].as_u64(), t["cycle_rounds"].as_u64()) {
-                (Some(round), Some(total)) => format!("ポモドーロ {round}/{total}"),
-                _ => "単発タイマー".into(),
-            };
-            let detail = format!(
-                "{mode} / {kind} / {} / {}",
-                if waiting {
-                    "開始待ち"
-                } else if paused {
-                    "一時停止"
-                } else {
-                    "実行中"
-                },
-                timer_clock(remaining)
-            );
-            let mut entries = vec![format!(
-                "進捗 {} / {} ・ 累計集中時間 {}",
-                timer_clock(spent),
-                timer_clock(duration),
-                timer_clock(recorded + active_focus)
-            )];
-            if let Some(total) = t["cycle_rounds"].as_u64() {
-                let completed = t["completed_focus_rounds"].as_u64().unwrap_or_default();
-                let prior = t["prior_focus_seconds"].as_u64().unwrap_or_default();
-                entries.push(format!(
-                    "集中完了 {completed}/{total} ・ 次 {} ・ サイクルの集中時間 {}",
-                    phase_name(val(t, "next_phase")),
-                    timer_clock(prior + active_focus)
-                ));
-            }
-            if !title.is_empty() || !project.is_empty() {
-                entries.push(format!("{title}{project}"));
-            }
-            let (label, action) = if waiting {
-                ("開始", "start")
-            } else if paused {
-                ("再開", "resume")
-            } else {
-                ("一時停止", "pause")
-            };
-            let items = [
-                (label, ""),
-                ("途中終了", "タイマーを終了"),
-                ("スキップ", "次のフェーズへ"),
-                ("リセット", "現在のフェーズを開始待ちに戻す"),
-                ("更新", "残り時間を取得"),
-                ("メニューに戻る", ""),
-            ];
-            match ui::page(&detail, &items, 0, &entries, Some(&api.notices))? {
-                Some(0) => timer_action(api, t, action)?,
-                Some(1) => timer_action(api, t, "stop")?,
-                Some(2) => timer_action(api, t, "skip")?,
-                Some(3) => timer_action(api, t, "reset")?,
-                Some(4) => {}
-                _ => return Ok(()),
-            }
-        }
-    }
-}
 fn devices(api: &Api) -> Result<()> {
     loop {
         let devices = api.get("devices")?;
@@ -1135,7 +956,7 @@ fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
             0 => calendar(api),
             1 => tasks(api),
             2 => notes(api),
-            3 => timer(api),
+            3 => timer::run(api),
             4 => (|| {
                 let path = required("保存先", "workspace-export.json")?;
                 if Path::new(&path).exists() && !boolean("上書きしますか", false)? {

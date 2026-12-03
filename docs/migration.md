@@ -20,6 +20,25 @@
 
 Compose では `docker compose exec -T app ls /app/backups` で名前を確認し、`docker compose cp app:/app/backups/<ファイル名> ./workspace.dump` で取得します。直接起動の PostgreSQL は、DB と同じか新しいメジャー版の `pg_dump` を使います。
 
+### 外部バックアップ
+
+既定は無効です。ローカルへの自動バックアップは引き続き動作します。
+
+1. 別ホストの SFTP や S3 互換ストレージを rclone に登録し、その上に `crypt` リモートを設定します。設定ファイルと暗号鍵は復元に必要です。[rclone crypt](https://rclone.org/crypt/)
+2. `.env` に `BACKUP_REMOTE_ENABLED=true`、`BACKUP_REMOTE=workspace-crypt:backups`、`BACKUP_RCLONE_CONFIG=/run/secrets/rclone.conf` を設定します。Compose では次の上書き設定を追加し、`-f compose.yaml -f <上書き設定>` で起動します。直接起動では rclone を PATH に置き、設定ファイルの絶対パスを指定します。
+
+   ```yaml
+   services:
+     app:
+       volumes:
+         - /srv/workspace/secrets/rclone.conf:/run/secrets/rclone.conf:ro
+   ```
+
+   ファイルはコンテナの `node` ユーザーが読める権限にし、Git に含めないでください。
+3. `rclone lsf workspace-crypt:backups --config <設定ファイル>` で転送を確認します。復元時は `rclone copyto workspace-crypt:backups/<ファイル名> ./workspace.dump --config <設定ファイル>` で取得し、下記の DB 別手順を使います。
+
+外部コピーに失敗すると、起動時と最長1時間間隔で再試行します。その間はローカル世代を保持します。外部側の保存期間は転送先で設定してください。[rclone copy](https://rclone.org/commands/rclone_copy/)
+
 ## PostgreSQL
 
 更新直前のバックアップでは、`docker compose stop app` で書き込みを止めます。以下は DB 名が `workspace` の例です。ダンプ先は未使用のファイル名を選び、アクセス権を制限してください。

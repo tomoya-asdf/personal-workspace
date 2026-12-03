@@ -24,7 +24,7 @@ Windows で DLL が不足する場合は [Visual C++ 再頒布可能パッケー
 | `workspace --help` | コマンド一覧 |
 | `workspace projects [id]` / `workspace effort week` | プロジェクト参照と工数。月集計は `effort month --date YYYY-MM-DD` |
 | `workspace view <id>` / `workspace edit <id>` | 既定のブラウザで閲覧、外部エディタで編集。Web の閲覧にはブラウザ側のログインが必要 |
-| `workspace timer` | ポモドーロ・単発タイマー。進捗とポモドーロ設定を Web と共有 |
+| `workspace timer` | ポモドーロ・単発タイマー。残り時間は自動更新し、進捗と設定は Web と共有 |
 | `workspace test-notification` | Windows 通知と端末ベルを確認 |
 | `workspace update` | 公開版を確認し配布ページを開く |
 

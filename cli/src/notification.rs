@@ -116,6 +116,9 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
         }
         match api.get("watch") {
             Ok(s) => {
+                if let Some(snapshot) = crate::timer::Snapshot::from_state(&s) {
+                    *api.timer_watch.lock().unwrap() = Some(snapshot);
+                }
                 if disconnected {
                     api.notices.show("通知の接続が復旧しました".into());
                     disconnected = false;

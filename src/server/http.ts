@@ -10,7 +10,7 @@ export interface RequestContext {
   m: string;
 }
 
-const secure=process.env.COOKIE_SECURE==='true';
+const secure=process.env.COOKIE_SECURE==='true'||process.env.APP_ORIGIN?.trim().toLowerCase().startsWith('https://');
 export class HttpError extends Error { status:number; constructor(status:number,message:string){super(message);this.status=status;} }
 export function fail(status:number,msg:string):never{throw new HttpError(status,msg);}
 export function cookie(req:IncomingMessage,name:string){return (req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(name+'='))?.slice(name.length+1)||'';}

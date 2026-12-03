@@ -119,7 +119,7 @@ pub fn menu(
     selected: usize,
     notices: &Notices,
 ) -> Result<Option<usize>> {
-    choose(detail, items, selected, &[], Some(notices), true)
+    Ok(choose(detail, items, selected, &[], Some(notices), true, None)?.selection())
 }
 
 pub fn input(prompt: &str, initial: &str) -> Result<String> {
@@ -213,7 +213,46 @@ pub fn page(
     entries: &[String],
     notices: Option<&Notices>,
 ) -> Result<Option<usize>> {
-    choose(detail, items, selected, entries, notices, false)
+    Ok(choose(detail, items, selected, entries, notices, false, None)?.selection())
+}
+
+pub enum PageUpdate {
+    Unchanged,
+    Redraw(String, Vec<String>),
+    Reload,
+}
+
+pub enum PageChoice {
+    Selected(usize),
+    Closed,
+    Reload,
+}
+
+impl PageChoice {
+    fn selection(self) -> Option<usize> {
+        match self {
+            Self::Selected(index) => Some(index),
+            _ => None,
+        }
+    }
+}
+
+pub fn live_page(
+    detail: &str,
+    items: &[Item<'_>],
+    entries: &[String],
+    notices: &Notices,
+    update: &mut impl FnMut() -> PageUpdate,
+) -> Result<PageChoice> {
+    choose(
+        detail,
+        items,
+        0,
+        entries,
+        Some(notices),
+        false,
+        Some(update),
+    )
 }
 
 fn choose(
@@ -223,11 +262,12 @@ fn choose(
     entries: &[String],
     notices: Option<&Notices>,
     root: bool,
-) -> Result<Option<usize>> {
+    mut update: Option<&mut dyn FnMut() -> PageUpdate>,
+) -> Result<PageChoice> {
     if items.is_empty() {
-        return Ok(None);
+        return Ok(PageChoice::Closed);
     }
-    let (width, height) = terminal::size().unwrap_or((0, 0));
+    let (mut width, mut height) = terminal::size().unwrap_or((0, 0));
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let theme = ColorfulTheme::default();
         let labels: Vec<_> = items.iter().map(|item| item.0).collect();
@@ -238,7 +278,8 @@ fn choose(
             .with_prompt(format!("{TITLE} | {detail}"))
             .items(&labels)
             .default(selected)
-            .interact_opt()?);
+            .interact_opt()?
+            .map_or(PageChoice::Closed, PageChoice::Selected));
     }
 
     let screen = Screen::enter()?;
@@ -249,7 +290,11 @@ fn choose(
     let mut notice = notices.map(Notices::current).unwrap_or_default();
     let mut redraw = true;
     let mut layout = Layout::new(width, height, entries.len());
+    let mut live: Option<(String, Vec<String>)> = None;
     loop {
+        let (detail, entries) = live.as_ref().map_or((detail, entries), |(heading, rows)| {
+            (heading.as_str(), rows.as_slice())
+        });
         if redraw {
             let selected_row = selected / layout.columns;
             first = first
@@ -265,6 +310,21 @@ fn choose(
             let latest = notices.map(Notices::current).unwrap_or_default();
             redraw = latest != notice;
             notice = latest;
+            if let Some(update) = &mut update {
+                match update() {
+                    PageUpdate::Unchanged => {}
+                    PageUpdate::Reload => return Ok(PageChoice::Reload),
+                    PageUpdate::Redraw(detail, rows) => {
+                        if rows.len() != entries.len() {
+                            layout = Layout::new(width, height, rows.len());
+                            entry = entry.min(rows.len().saturating_sub(1));
+                            list_focused &= layout.entry_rows > 0;
+                        }
+                        live = Some((detail, rows));
+                        redraw = true;
+                    }
+                }
+            }
             continue;
         }
         redraw = true;
@@ -276,8 +336,8 @@ fn choose(
                     KeyCode::Char('q' | 'Q') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Err(BackToMenu.into());
                     }
-                    KeyCode::Enter if !list_focused => return Ok(Some(selected)),
-                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Enter if !list_focused => return Ok(PageChoice::Selected(selected)),
+                    KeyCode::Esc => return Ok(PageChoice::Closed),
                     KeyCode::Tab | KeyCode::BackTab
                         if entries.len() > 1 && layout.entry_rows > 0 =>
                     {
@@ -314,7 +374,7 @@ fn choose(
                         .hit(mouse.column, mouse.row, first)
                         .filter(|&i| i <= last)
                     {
-                        return Ok(Some(index));
+                        return Ok(PageChoice::Selected(index));
                     }
                     redraw = false;
                 }
@@ -330,7 +390,8 @@ fn choose(
                 MouseEventKind::ScrollUp => selected = selected.saturating_sub(layout.columns),
                 _ => redraw = false,
             },
-            Event::Resize(width, height) => {
+            Event::Resize(columns, lines) => {
+                (width, height) = (columns, lines);
                 layout = Layout::new(width, height, entries.len());
                 first = 0;
                 if layout.entry_rows == 0 {
