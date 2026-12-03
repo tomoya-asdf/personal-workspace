@@ -4,7 +4,7 @@ import { esc } from './format.js';
 
 const labels:Record<SearchKind,string>={tasks:'タスク',events:'予定',notes:'ノート',projects:'プロジェクト'};
 
-export function workspaceSearch(openResult:(kind:string,id:string)=>Promise<void>){
+export function workspaceSearch(openResult:(kind:string,id:string)=>Promise<void>,openPalette:()=>void){
   const host=document.createElement('dialog');
   host.id='workspace-search';
   host.setAttribute('aria-labelledby','workspace-search-title');
@@ -24,7 +24,8 @@ export function workspaceSearch(openResult:(kind:string,id:string)=>Promise<void
 
   function render(){
     return `<div class="dialog-head"><h2 id="workspace-search-title">横断検索</h2>
-      <button type="button" class="ghost" data-search-close aria-label="閉じる">✕</button></div>
+      <div class="row"><button type="button" data-search-palette aria-haspopup="dialog" aria-controls="command-palette">コマンドパレット</button>
+      <button type="button" class="ghost" data-search-close aria-label="閉じる">✕</button></div></div>
       <div class="dialog-body"><form id="workspace-search-form" class="workspace-search-form" role="search">
       <label>検索語<input type="search" name="q" maxlength="120" required autofocus value="${esc(query)}"></label>
       <label>種類<select name="kind"><option value="all">すべて</option>${Object.entries(labels).map(([key,label])=>
@@ -50,6 +51,7 @@ export function workspaceSearch(openResult:(kind:string,id:string)=>Promise<void
   host.addEventListener('click',async event=>{
     const button=(event.target as Element).closest<HTMLButtonElement>('button');
     if(event.target===host||button?.hasAttribute('data-search-close'))host.close();
+    if(button?.hasAttribute('data-search-palette'))openPalette();
     if(!button?.dataset.searchKind)return;
     try{await openResult(button.dataset.searchKind,button.dataset.id||'');}
     catch(error){

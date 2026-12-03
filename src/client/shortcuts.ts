@@ -23,11 +23,18 @@ export function workspaceShortcuts(host:HTMLElement,labels:Record<string,string>
   }
 
   let bindings=readBindings();
-  const commands=()=>Object.entries(labels).map(([action,label])=>({action,label,key:bindings.get(action)??defaults[action]??''}));
+  function commands(){
+    const assigned=new Set(bindings.values());
+    return Object.entries(labels).map(([action,label])=>{
+      const defaultKey=defaults[action]??'';
+      return {action,label,key:bindings.get(action)??(assigned.has(defaultKey)?'':defaultKey)};
+    });
+  }
 
   function updateFields(){
+    const keys=new Map(commands().map(({action,key})=>[action,key]));
     for(const input of host.querySelectorAll<HTMLInputElement>('input[data-shortcut]')){
-      input.value=bindings.get(input.dataset.shortcut!)??defaults[input.dataset.shortcut!]??'';
+      input.value=keys.get(input.dataset.shortcut!)??'';
       const clear=input.parentElement?.querySelector<HTMLButtonElement>('button');
       if(clear)clear.disabled=!input.value;
     }
@@ -54,7 +61,7 @@ export function workspaceShortcuts(host:HTMLElement,labels:Record<string,string>
       </div>`).join('')}</div></section>`;
   }
 
-  function keydown(event:KeyboardEvent){
+  function keydown(event:KeyboardEvent,isAvailable:(action:string)=>boolean){
     if(event.defaultPrevented||event.repeat||event.isComposing||event.getModifierState('AltGraph'))return;
     const target=event.target;
     if(!(target instanceof HTMLElement))return;
@@ -71,7 +78,7 @@ export function workspaceShortcuts(host:HTMLElement,labels:Record<string,string>
       }
       bindings.set(action,key);
       save();
-    }else if(match){
+    }else if(match&&isAvailable(match)){
       event.preventDefault();
       return match;
     }

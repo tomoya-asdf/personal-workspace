@@ -58,7 +58,8 @@ self.addEventListener('notificationclick', event => {
     const windows = await self.clients.matchAll({type:'window',includeUncontrolled:true});
     for (const window of windows) {
       const url = new URL(window.url);
-      if (url.origin === self.location.origin && url.pathname === '/') {
+      if (url.origin === self.location.origin && url.pathname === '/'
+        && !['notes','focus'].includes(url.searchParams.get('window'))) {
         try {
           const focused = await window.focus();
           focused.postMessage({type:'workspace-notification',path});

@@ -22,10 +22,17 @@ export function workspaceShortcuts(host, labels, defaults, report) {
         return new Map();
     }
     let bindings = readBindings();
-    const commands = () => Object.entries(labels).map(([action, label]) => ({ action, label, key: bindings.get(action) ?? defaults[action] ?? '' }));
+    function commands() {
+        const assigned = new Set(bindings.values());
+        return Object.entries(labels).map(([action, label]) => {
+            const defaultKey = defaults[action] ?? '';
+            return { action, label, key: bindings.get(action) ?? (assigned.has(defaultKey) ? '' : defaultKey) };
+        });
+    }
     function updateFields() {
+        const keys = new Map(commands().map(({ action, key }) => [action, key]));
         for (const input of host.querySelectorAll('input[data-shortcut]')) {
-            input.value = bindings.get(input.dataset.shortcut) ?? defaults[input.dataset.shortcut] ?? '';
+            input.value = keys.get(input.dataset.shortcut) ?? '';
             const clear = input.parentElement?.querySelector('button');
             if (clear)
                 clear.disabled = !input.value;
@@ -50,7 +57,7 @@ export function workspaceShortcuts(host, labels, defaults, report) {
         <button type="button" class="ghost" data-act="clear-shortcut" data-id="${action}" aria-label="${esc(label)}のショートカットを解除" ${key ? '' : 'disabled'}>解除</button>
       </div>`).join('')}</div></section>`;
     }
-    function keydown(event) {
+    function keydown(event, isAvailable) {
         if (event.defaultPrevented || event.repeat || event.isComposing || event.getModifierState('AltGraph'))
             return;
         const target = event.target;
@@ -72,7 +79,7 @@ export function workspaceShortcuts(host, labels, defaults, report) {
             bindings.set(action, key);
             save();
         }
-        else if (match) {
+        else if (match && isAvailable(match)) {
             event.preventDefault();
             return match;
         }
