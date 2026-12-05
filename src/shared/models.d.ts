@@ -3,7 +3,7 @@ export type Priority = 'low' | 'normal' | 'high';
 export type EventColor = 'blue' | 'green' | 'purple' | 'orange' | 'red';
 export type RepeatRule = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type Flag = 0 | 1;
-export type SearchKind = 'tasks' | 'events' | 'notes' | 'projects';
+export type SearchKind = 'goals' | 'tasks' | 'events' | 'notes' | 'projects';
 export type SearchHit = {kind:SearchKind;id:string;title:string;excerpt:string;updated_at:string};
 export type SearchResponse = {results:SearchHit[];has_more:boolean};
 
@@ -45,6 +45,17 @@ export interface Project {
   id: string;
   name: string;
   description: string;
+  goal_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Goal {
+  id: string;
+  title: string;
+  description: string;
+  due_date: string | null;
+  status: TaskStatus;
   created_at: string;
   updated_at: string;
 }
@@ -200,6 +211,7 @@ export type DisplayEvent = Pick<Event, 'id' | 'title' | 'start_at' | 'end_at' | 
 export type DisplayTask = Pick<Task, 'id' | 'title' | 'status' | 'priority' | 'due_date' | 'category'>;
 
 export interface WorkspaceState {
+  goals: Goal[];
   projects: Project[];
   task_series: TaskSeries[];
   tasks: Task[];

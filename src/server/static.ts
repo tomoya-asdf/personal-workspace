@@ -10,6 +10,7 @@ const files=new Set([
   '/assets/project-view.js','/assets/task-planning.js','/assets/pwa.js',
   '/assets/preferences.js','/assets/timer-sounds.js','/assets/search.js',
   '/assets/shortcuts.js','/assets/command-palette.js',
+  '/assets/goal-view.js','/assets/theme.js',
   '/assets/notes/markdown.js','/assets/notes/view.js',
 ]);
 const types:Record<string,string>={
@@ -24,7 +25,7 @@ export async function staticPage({res,p,m}:RequestContext){
     res.setHeader('Content-Security-Policy',String(res.getHeader('Content-Security-Policy')).replace("img-src 'self' data:",'img-src data:'));
   }
   if(m!=='GET'&&m!=='HEAD')fail(405,'Method not allowed');
-  const file=p==='/'||p==='/kiosk'?'index.html'
+  const file=p==='/'||p==='/kiosk'||p==='/window=notes-viewonly'?'index.html'
     : files.has(p)||/^\/assets\/vendor\/[a-zA-Z0-9_.-]+$/.test(p)?p.slice(1):undefined;
   if(!file)fail(404,'Not found');
   const data=await readFile(resolve('public',file)).catch(()=>fail(404,'Not found'));

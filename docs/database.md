@@ -4,6 +4,7 @@ PostgreSQL と SQLite は[共通マイグレーション](../src/database/migrat
 
 ```mermaid
 erDiagram
+  GOALS o|--o{ PROJECTS : groups
   PROJECTS o|--o{ TASKS : groups
   PROJECTS o|--o{ EVENTS : groups
   PROJECTS o|--o{ NOTES : groups
@@ -23,7 +24,7 @@ erDiagram
   NOTES ||--o{ ATTACHMENTS : contains
 ```
 
-- タスク・プロジェクト削除時は関連IDを解除します。タイマー履歴には開始時のタスク名が残ります。
+- 目標・プロジェクト・タスクの削除時は関連IDを解除します。タイマー履歴には開始時のタスク名が残ります。
 - ゴミ箱は `deleted_at` で管理します。完全削除で履歴と添付も削除します。添付本体は Base64 で保存します。
 - 繰り返しタスクは `series_id, occurrence_date`、稼働・開始待ちタイマーは `active_slot` で一意です。
 - 配信はイベント・端末ごとに一意です。端末削除で設定とキューも消えます。購読鍵はDB、VAPID 秘密鍵はデプロイ設定に保管します。
@@ -36,5 +37,6 @@ erDiagram
 | 4 | ポモドーロ・Web Push |
 | 5 | タイマー設定・長休憩・開始待ち・経過ミリ秒 |
 | 6 | セッション利用日時・認証の試行制限 |
+| 7 | 目標とプロジェクトの紐づけ |
 
-起動時にDBロック下で適用し、`schema_migrations` に記録します。失敗時はロールバックし、バージョン5への移行時は進行中のサイクル設定を引き継ぎます。
+移行は起動時にDBロック下で実行し、`schema_migrations` に記録します。失敗時はロールバックします。バージョン5への移行では進行中のサイクル設定を引き継ぎます。

@@ -11,6 +11,11 @@ interface NotesView {
   missingNote: boolean;
   expandedFolders: Set<string>;
   sort: NoteSort;
+  readOnly?: boolean;
+}
+
+export function notesReaderUrl(id?:string){
+  return '/window=notes-viewonly'+(id?'?'+new URLSearchParams({note:id}):'');
 }
 
 export const noteSortLabels = {'updated-new':'更新が新しい順','updated-old':'更新が古い順','created-new':'作成が新しい順','title':'タイトル順'} as const;
@@ -66,7 +71,18 @@ export function renderTrash(trash:TrashedNote[]){
   return `<section class="panel"><div class="panel-head"><h2>ゴミ箱</h2>${button('ノートに戻る','close-trash')}</div>
     ${rows.join('')||empty('ゴミ箱は空です')}</section>`;
 }
-export function renderNotes({notes,tasks,search,noteId,noteFolder,missingNote,expandedFolders,sort}:NotesView){
+function noteContent(n:Note,tasks:Task[],readOnly:boolean){
+  return `<section class="panel note-content"><div class="panel-head"><div><p class="eyebrow">${esc(n.folder||'未分類')}</p><h2>${esc(n.title)}</h2></div>
+    <div class="row">${readOnly?'':`<a class="secondary" href="${esc(notesReaderUrl(n.id))}">閲覧専用で開く</a>${button('履歴','open-note-history',n.id)}`}
+      ${button('MD出力','export-note',n.id)}${readOnly?'':button('編集','edit-note',n.id,'primary')}</div></div>
+    <div class="markdown">${markdown(n.content)}</div><p class="muted small">更新 ${dateLabel(n.updated_at)}${n.kiosk?' ・ Kiosk表示':''}${n.task_id?' ・ 関連タスク '+esc(tasks.find(t=>t.id===n.task_id)?.title||''):''}</p></section>`;
+}
+
+export function renderNotes({notes,tasks,search,noteId,noteFolder,missingNote,expandedFolders,sort,readOnly=false}:NotesView){
+  if(readOnly&&noteId){
+    const note=notes.find(item=>item.id===noteId);
+    return note?noteContent(note,tasks,true):empty('ノートが見つかりません');
+  }
   const query=search.toLowerCase();
   const list=notes.filter(n=>{
     const path=folderPath(n.folder||'');
@@ -74,17 +90,20 @@ export function renderNotes({notes,tasks,search,noteId,noteFolder,missingNote,ex
       && `${n.title} ${n.content} ${n.folder} ${n.tags}`.toLowerCase().includes(query);
   }).sort((a,b)=>orderedNotes(a,b,sort));
   const n=missingNote?undefined:list.find(item=>item.id===noteId)||list[0];
-  return `<div class="notes-layout">
+  return `<div class="${readOnly?'notes-reader-list':'notes-layout'}">
     <section class="panel note-list">
-      <div class="panel-head"><h2>フォルダ</h2><div class="row">${button('ゴミ箱','open-trash')}${button('＋ ノート追加','new-note','','primary')}</div></div>
+      <div class="panel-head"><h2>フォルダ</h2>${readOnly?'':`<div class="row">${button('ゴミ箱','open-trash')}${button('＋ ノート追加','new-note','','primary')}</div>`}</div>
       ${noteTree(notes,noteFolder,expandedFolders)}
       <label>検索<input id="search" class="search" value="${esc(search)}" placeholder="この一覧から検索"></label>
       <label class="note-sort">並び順<select name="note-sort">
         ${Object.entries(noteSortLabels).map(([value,label])=>`<option value="${value}" ${sort===value?'selected':''}>${label}</option>`).join('')}
       </select></label>
-      <div id="note-list">${list.map(item=>`<button class="note-row ${n?.id===item.id?'chosen':''}" data-act="select-note" data-id="${esc(item.id)}" aria-pressed="${n?.id===item.id}"><strong>${item.pinned?'★ ':''}${esc(item.title)}</strong><small>${esc(item.folder||'未分類')}${item.tags?' ・ '+esc(item.tags):''}</small></button>`).join('')||empty('該当するノートはありません')}</div>
+      <div id="note-list">${list.map(item=>{
+        const label=`<strong>${item.pinned?'★ ':''}${esc(item.title)}</strong><small>${esc(item.folder||'未分類')}${item.tags?' ・ '+esc(item.tags):''}</small>`;
+        return readOnly?`<a class="note-row" href="${esc(notesReaderUrl(item.id))}">${label}</a>`:
+          `<button class="note-row ${n?.id===item.id?'chosen':''}" data-act="select-note" data-id="${esc(item.id)}" aria-pressed="${n?.id===item.id}">${label}</button>`;
+      }).join('')||empty('該当するノートはありません')}</div>
     </section>
-    <section class="panel note-content">${n?`<div class="panel-head"><div><p class="eyebrow">${esc(n.folder||'未分類')}</p><h2>${esc(n.title)}</h2></div><div class="row">${button('履歴','open-note-history',n.id)}${button('MD出力','export-note',n.id)}${button('編集','edit-note',n.id,'primary')}</div></div>
-      <div class="markdown">${markdown(n.content)}</div><p class="muted small">更新 ${dateLabel(n.updated_at)}${n.kiosk?' ・ Kiosk表示':''}${n.task_id?' ・ 関連タスク '+esc(tasks.find(t=>t.id===n.task_id)?.title||''):''}</p>`:empty('表示するノートを選択してください')}</section>
+    ${readOnly?'':n?noteContent(n,tasks,false):`<section class="panel note-content">${empty('表示するノートを選択してください')}<a class="secondary" href="${notesReaderUrl()}">閲覧専用で開く</a></section>`}
   </div>`;
 }

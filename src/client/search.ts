@@ -2,7 +2,7 @@ import type { SearchKind, SearchResponse } from '../shared/models.js';
 import { api, errorMessage } from './api.js';
 import { esc } from './format.js';
 
-const labels:Record<SearchKind,string>={tasks:'タスク',events:'予定',notes:'ノート',projects:'プロジェクト'};
+const labels:Record<SearchKind,string>={goals:'目標',projects:'プロジェクト',tasks:'タスク',events:'予定',notes:'ノート'};
 
 export function workspaceSearch(openResult:(kind:string,id:string)=>Promise<void>,openPalette:()=>void){
   const host=document.createElement('dialog');

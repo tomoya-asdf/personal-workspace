@@ -19,6 +19,7 @@ use std::{
 };
 
 mod browser;
+mod goals;
 mod network;
 mod notification;
 mod profile;
@@ -48,13 +49,17 @@ struct Args {
 #[derive(Subcommand)]
 enum Action {
     Menu,
-    Tasks,
-    Calendar,
-    Notes,
+    /// 目標一覧、またはIDで指定した目標の詳細
+    Goals {
+        id: Option<String>,
+    },
     /// プロジェクト一覧、またはIDで指定したプロジェクトの詳細
     Projects {
         id: Option<String>,
     },
+    Tasks,
+    Calendar,
+    Notes,
     /// プロジェクト別の予定工数と実績工数
     Effort {
         #[arg(value_enum, default_value_t = projects::Period::Week)]
@@ -922,16 +927,21 @@ enum MenuExit {
 }
 
 fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
+    const TIMER_ITEM: usize = 5;
     const ITEMS: &[ui::Item<'_>] = &[
+        ("目標", "進捗と関連プロジェクト"),
+        ("プロジェクト", "関連データと工数レポート"),
         ("カレンダー", "予定と繰り返しの管理"),
         ("タスク", "一覧・追加・進捗管理"),
         ("ノート", "閲覧・外部エディタで編集"),
         ("集中タイマー", "ポモドーロ・単発の集中と休憩"),
-        ("JSON エクスポート", "予定・タスク・ノートを書き出し"),
+        (
+            "JSON エクスポート",
+            "目標・プロジェクト・予定・タスク・ノートを書き出し",
+        ),
         ("Kiosk 端末", "端末一覧と登録コード"),
         ("接続先を変更", "別のサーバーでログイン"),
         ("アップデートを確認", "GitHub Releases"),
-        ("プロジェクト", "関連データと工数レポート"),
         ("ログアウト", "この接続先のログイン保持を解除"),
         ("終了", "ウィンドウを閉じる"),
     ];
@@ -942,7 +952,7 @@ fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
             .take()
             .unwrap_or_else(|| format!("接続先  {}", api.base));
         let choice = if std::mem::take(&mut open_timer) {
-            3
+            TIMER_ITEM
         } else {
             match ui::menu(&detail, ITEMS, selected, &api.notices) {
                 Ok(Some(choice)) => choice,
@@ -953,11 +963,13 @@ fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
         };
         selected = choice;
         let result = match choice {
-            0 => calendar(api),
-            1 => tasks(api),
-            2 => notes(api),
-            3 => timer::run(api),
-            4 => (|| {
+            0 => goals::menu(api),
+            1 => projects::menu(api),
+            2 => calendar(api),
+            3 => tasks(api),
+            4 => notes(api),
+            TIMER_ITEM => timer::run(api),
+            6 => (|| {
                 let path = required("保存先", "workspace-export.json")?;
                 if Path::new(&path).exists() && !boolean("上書きしますか", false)? {
                     return Ok(());
@@ -966,19 +978,18 @@ fn menu(api: &Api, mut open_timer: bool) -> Result<MenuExit> {
                 status = Some("出力しました（添付本体はDBバックアップ対象）".into());
                 Ok(())
             })(),
-            5 => devices(api),
-            6 => match prompt_url(api.base.as_str()) {
+            7 => devices(api),
+            8 => match prompt_url(api.base.as_str()) {
                 Ok(url) if url.trim() != api.base.as_str() => return Ok(MenuExit::Switch(url)),
                 Ok(_) => Ok(()),
                 Err(e) => Err(e),
             },
-            7 => (|| {
+            9 => (|| {
                 update::check()?;
                 pick("更新確認", &["メニューに戻る"])?;
                 Ok(())
             })(),
-            8 => projects::menu(api),
-            9 => return Ok(MenuExit::SignOut),
+            10 => return Ok(MenuExit::SignOut),
             _ => return Ok(MenuExit::Close),
         };
         if let Err(e) = result {
@@ -1089,6 +1100,7 @@ fn main() -> Result<()> {
             print_list(&api.state()?, "notes");
             Ok(())
         }
+        Action::Goals { ref id } => goals::print(&api.state()?, id.as_deref()),
         Action::Projects { ref id } => projects::print(&api.state()?, id.as_deref()),
         Action::Effort { period, ref date } => projects::print_effort(api, period, date.as_deref()),
         Action::Edit { ref id } | Action::View { ref id } => {

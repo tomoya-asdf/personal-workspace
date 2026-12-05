@@ -2,6 +2,7 @@ import type { SearchKind, SearchHit } from '../shared/models.js';
 import { fail, json, type RequestContext } from './http.ts';
 
 const entries:Record<SearchKind,string>={
+  goals:"SELECT 'goals' AS kind,id,title,description AS content,COALESCE(due_date,'') AS metadata,updated_at FROM goals",
   tasks:"SELECT 'tasks' AS kind,id,title,description AS content,category AS metadata,updated_at FROM tasks",
   events:"SELECT 'events' AS kind,id,title,description AS content,category AS metadata,updated_at FROM events",
   notes:"SELECT 'notes' AS kind,id,title,content,folder || ' ' || tags AS metadata,updated_at FROM notes WHERE deleted_at IS NULL",

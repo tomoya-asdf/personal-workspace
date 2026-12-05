@@ -2,15 +2,19 @@
 
 ## 更新
 
-1. 現在のコミット・`.env`・DB の保存先を控え、[PostgreSQL](#postgresql) または [SQLite](#sqlite) をバックアップします。失敗時は更新を中断します。
-2. `git pull --ff-only` の後、`docker compose up -d --build --wait` を実行します。既存の `-p`、`-f`、`--env-file` を引き継ぎます。SQLite は `npm ci`、`npm run build` 後、同じ `SQLITE_PATH` で起動します。
-3. 起動時に[マイグレーション](database.md)が適用されます。`/health` と既存のデータを確認します。v0.2.1 より前からの更新では Web と CLI で再ログインします。
+1. コミット・`.env`・DB の保存先を控え、[PostgreSQL](#postgresql) または [SQLite](#sqlite) をバックアップします。失敗時は中断します。
+2. `git pull --ff-only` 後に起動します。Compose は `docker compose up -d --build --wait` と既存の `-p`、`-f`、`--env-file` を使います。SQLite は `npm ci` と `npm run build` を実行し、同じ `SQLITE_PATH` を使います。
+3. 起動時の[移行](database.md)後、`/health` と既存データを確認します。v0.2.1 より前からの更新では Web と CLI で再ログインします。
 
 切り戻す場合は、更新前のバックアップを別DBに復元して旧コミットで起動します。移行後のDBも保管します。
 
 ## 自動バックアップ
 
-既定は24時間ごと、最新7件です。`BACKUP_INTERVAL_HOURS` は1〜168時間（0で無効）、`BACKUP_RETENTION` は1〜365件です。保存先は `BACKUP_DIR`（直接起動は `backups/`、Compose は `/app/backups`）。Compose では `docker compose cp app:/app/backups/<ファイル名> .` で取得できます。
+既定は24時間ごとに最新7件を保存します。
+
+- 間隔は `BACKUP_INTERVAL_HOURS`（1〜168時間、0で無効）、件数は `BACKUP_RETENTION`（1〜365件）で設定します。
+- 保存先は `BACKUP_DIR`（直接起動は `backups/`、Compose は `/app/backups`）です。
+- Compose では `docker compose cp app:/app/backups/<ファイル名> .` で取得できます。
 
 ### 外部バックアップ
 
@@ -31,7 +35,12 @@ services:
       - /srv/workspace/secrets/rclone.conf:/run/secrets/rclone.conf:ro
 ```
 
-`-f compose.yaml -f <上書き設定>` で起動します。`rclone lsf workspace-crypt:backups --config <設定ファイル>` で確認し、復元時は `rclone copyto workspace-crypt:backups/<ファイル名> ./workspace.dump --config <設定ファイル>` で取得します。失敗時はローカル世代を保持し、起動時と最長1時間間隔で再試行します。外部の保存期間は転送先で設定します。
+`-f compose.yaml -f <上書き設定>` で起動します。保存期間は転送先で設定します。転送に失敗するとローカル世代を保持し、起動時と最長1時間間隔で再試行します。
+
+```sh
+rclone lsf workspace-crypt:backups --config <設定ファイル>
+rclone copyto workspace-crypt:backups/<ファイル名> ./workspace.dump --config <設定ファイル>
+```
 
 ## PostgreSQL
 

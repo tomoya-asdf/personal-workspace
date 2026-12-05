@@ -3,6 +3,7 @@ use reqwest::Url;
 
 pub(crate) fn note_url(base: &Url, id: &str) -> Url {
     let mut url = base.clone();
+    url.set_path("/window=notes-viewonly");
     url.query_pairs_mut().append_pair("note", id);
     url
 }
@@ -66,7 +67,7 @@ mod tests {
         let url = note_url(&base, "note&other=value");
         assert_eq!(
             url.as_str(),
-            "https://workspace.example/?note=note%26other%3Dvalue"
+            "https://workspace.example/window=notes-viewonly?note=note%26other%3Dvalue"
         );
     }
 }

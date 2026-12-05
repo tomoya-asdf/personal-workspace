@@ -4,14 +4,16 @@
 
 ## 認証
 
-`POST /api/login` に `{"password":"…"}` を送り、以後は `ws_session` Cookie を使います。Kiosk は `ws_kiosk` を使います。変更時は `X-Workspace: 1` を付け、JSON を送る場合は `Content-Type: application/json` を指定します。ブラウザの変更リクエストは設定済みの `APP_ORIGIN` と照合されます。
+`POST /api/login` に `{"password":"…"}` を送り、以後は `ws_session` Cookie を使います。Kiosk は `ws_kiosk` を使います。
+
+変更には `X-Workspace: 1`、JSON には `Content-Type: application/json` を指定します。ブラウザからの変更は `APP_ORIGIN` と照合します。
 
 管理セッションは最長14日間、未使用7日間で失効します。ログイン・Kiosk 登録の試行制限は再起動後も有効です。
 
 ## データ
 
-- `/api/search?q=…&kind=all` で横断検索します。対象は `tasks`、`events`、`notes`、`projects` で絞れます。最大40件でゴミ箱は除外します。
-- 更新時に `project_id`・`category` を省略すると既存値を維持します。空文字で解除でき、`project_id` は `null` でも解除できます。Kiosk は既定で非公開です。
+- `/api/search?q=…&kind=all` で最大40件を横断検索します。`kind` は `goals`、`projects`、`tasks`、`events`、`notes` で絞れます。ゴミ箱は検索対象外です。
+- 更新時に `goal_id`・`project_id`・`category` を省略すると既存値を維持します。空文字で解除でき、ID は `null` でも解除できます。Kiosk は既定で非公開です。
 - タスクの完了時に未完了の子・先行タスク・チェック項目があると409になります。繰り返しタスクの月末は末日に補正し、停止中の期日は再開時に飛ばします。
 - 終日予定は日付、時刻付き予定は ISO 8601 を使います。終了日は範囲外で、`repeat_until` は最終日を含みます。
 - ノートの更新・履歴の復元には現在の `version` が必要です。ゴミ箱の移動・復元で版は変わりません。添付は最大10 MiB、強制ダウンロードは `?download=1` です。

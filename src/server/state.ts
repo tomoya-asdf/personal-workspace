@@ -1,5 +1,6 @@
 import type { Queries } from '../database/connection.ts';
 import type { ActiveTimer, Event, Note, TimerSession, WorkspaceState } from '../shared/models.js';
+import { listGoals } from './goals.ts';
 import { json, type RequestContext } from './http.ts';
 import { listProjects } from './projects.ts';
 import { calculateTaskProgress, readTasks } from './task-graph.ts';
@@ -15,6 +16,7 @@ async function recordedFocusSeconds(db:Queries) {
 
 async function state(db:Queries,timer:ActiveTimer|null):Promise<WorkspaceState>{
   return {
+    goals:await listGoals(db),
     projects:await listProjects(db),
     task_series:await listTaskSeries(db),
     tasks:calculateTaskProgress(await readTasks(db)),
@@ -45,6 +47,7 @@ export async function stateRoutes({db,res,p,m}:RequestContext){
     if(p==='/api/export'&&m==='GET')return json(res,await db.transaction(async transaction=>({
       format:'personal-workspace/2',
       exported_at:now(),
+      goals:await listGoals(transaction),
       projects:await listProjects(transaction),
       task_series:await listTaskSeries(transaction),
       tasks:calculateTaskProgress(await readTasks(transaction)),

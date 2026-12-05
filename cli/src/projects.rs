@@ -51,6 +51,12 @@ pub(crate) fn label(state: &Value, record: &Value) -> Option<String> {
 
 fn project_entries(project: &Value, state: &Value) -> Vec<String> {
     let mut entries = Vec::new();
+    if let Some(goal) = rows(state, "goals")
+        .iter()
+        .find(|goal| val(goal, "id") == val(project, "goal_id"))
+    {
+        entries.push(format!("上位目標  {}", clean(val(goal, "title"))));
+    }
     if let Some(description) = project["description"].as_str().filter(|s| !s.is_empty()) {
         entries.push(clean(description));
     }
@@ -200,6 +206,48 @@ fn form(project: &Value) -> Result<Value> {
     Ok(json!({"name":name,"description":description}))
 }
 
+pub(crate) fn create_for_goal(api: &Api, goal_id: &str) -> Result<()> {
+    let mut data = form(&Value::Null)?;
+    data["goal_id"] = json!(goal_id);
+    api.post("projects", data)?;
+    Ok(())
+}
+
+pub(crate) fn show(api: &Api, state: &Value, project: &Value) -> Result<()> {
+    let items = [
+        ("関連ノートを閲覧", "閲覧専用画面で開く"),
+        ("集中開始", "プロジェクトの集中時間を計測"),
+        ("戻る", ""),
+    ];
+    let entries = project_entries(project, state);
+    let project_id = val(project, "id");
+    let notes: Vec<_> = rows(state, "notes")
+        .iter()
+        .filter(|note| val(note, "project_id") == project_id)
+        .cloned()
+        .collect();
+    loop {
+        match ui::page(
+            &clean(val(project, "name")),
+            &items,
+            0,
+            &entries,
+            Some(&api.notices),
+        )? {
+            Some(0) => {
+                if let Some(note) = crate::choose_row("関連ノート", &notes)? {
+                    crate::view_note(api, note)?;
+                }
+            }
+            Some(1) => {
+                crate::timer::start_timer(api, None, "focus", Some(project_id))?;
+                return crate::timer::run(api);
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn choose(state: &Value) -> Result<Option<&Value>> {
     let projects = rows(state, "projects");
     if projects.is_empty() {
@@ -216,10 +264,11 @@ pub(crate) fn menu(api: &Api) -> Result<()> {
     let items = [
         ("詳細", "タスク・予定・ノート・作業履歴"),
         ("新規作成", "プロジェクトを登録"),
-        ("編集", "名前と説明を変更"),
+        ("編集", "名前・説明・上位目標を変更"),
         ("集中開始", "プロジェクトの集中時間を計測"),
         ("工数レポート", "週・月単位で比較"),
         ("削除", "関連データを未所属に変更"),
+        ("上位目標を開く", "関連プロジェクトと進捗を確認"),
         ("メニューに戻る", ""),
     ];
     loop {
@@ -231,21 +280,23 @@ pub(crate) fn menu(api: &Api) -> Result<()> {
         match ui::page("プロジェクト", &items, 0, &list, Some(&api.notices))? {
             Some(0) => {
                 if let Some(project) = choose(&state)? {
-                    ui::page(
-                        &clean(val(project, "name")),
-                        &[("戻る", "")],
-                        0,
-                        &project_entries(project, &state),
-                        Some(&api.notices),
-                    )?;
+                    show(api, &state, project)?;
                 }
             }
             Some(1) => {
-                api.post("projects", form(&Value::Null)?)?;
+                let mut data = form(&Value::Null)?;
+                if state["goals"].is_array() {
+                    data["goal_id"] = crate::goals::select(&state, "")?;
+                }
+                api.post("projects", data)?;
             }
             Some(2) => {
                 if let Some(project) = choose(&state)? {
-                    api.put(&format!("projects/{}", val(project, "id")), form(project)?)?;
+                    let mut data = form(project)?;
+                    if state["goals"].is_array() {
+                        data["goal_id"] = crate::goals::select(&state, val(project, "goal_id"))?;
+                    }
+                    api.put(&format!("projects/{}", val(project, "id")), data)?;
                 }
             }
             Some(3) => {
@@ -281,6 +332,16 @@ pub(crate) fn menu(api: &Api) -> Result<()> {
                     if boolean("所属を解除してプロジェクトを削除しますか", false)?
                     {
                         api.delete(&format!("projects/{}", val(project, "id")))?;
+                    }
+                }
+            }
+            Some(6) => {
+                if let Some(project) = choose(&state)? {
+                    let goal_id = val(project, "goal_id");
+                    if goal_id.is_empty() {
+                        crate::pick("上位目標はありません", &["戻る"])?;
+                    } else {
+                        crate::goals::show(api, goal_id)?;
                     }
                 }
             }

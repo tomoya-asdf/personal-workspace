@@ -5,7 +5,8 @@ import { api, ApiError, errorMessage, upload } from './api.js';
 import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
 import { download, exportIcs } from './export.js';
 import { markdown } from './notes/markdown.js';
-import { folderPath, inFolder, noteSortLabels, renderNotes, renderTrash, type NoteSort } from './notes/view.js';
+import { folderPath, inFolder, noteSortLabels, notesReaderUrl, renderNotes, renderTrash, type NoteSort } from './notes/view.js';
+import { goalForm, renderGoals } from './goal-view.js';
 import { projectForm, projectPicker, renderProjects } from './project-view.js';
 import { checklistRow, seriesForm, seriesHistory, seriesPanel, taskPlanningFields, taskPlanningInput } from './task-planning.js';
 import { clearNotifications, initializePwa, loadNotifications, logoutPush, renderNotifications } from './pwa.js';
@@ -13,12 +14,14 @@ import { readPreference, savePreference } from './preferences.js';
 import { workspaceSearch } from './search.js';
 import { workspaceShortcuts } from './shortcuts.js';
 import { workspaceCommandPalette } from './command-palette.js';
+import { appearanceSettings, changeTheme } from './theme.js';
 import { playCompletedTimer, pollCompletedTimers, prepareTimerSound, previewTimerSound, renderTimerSounds, resetTimerSounds, setTimerSound, updateTimerSound } from './timer-sounds.js';
 
-const emptyState=():WorkspaceState=>({projects:[],task_series:[],tasks:[],events:[],notes:[],timer:null,history:[],server_now:'',recorded_focus_seconds:0,
+const emptyState=():WorkspaceState=>({goals:[],projects:[],task_series:[],tasks:[],events:[],notes:[],timer:null,history:[],server_now:'',recorded_focus_seconds:0,
   timer_preferences:{focus_minutes:25,short_break_minutes:5,long_break_minutes:15,auto_start_break:true,auto_start_focus:false}});
 const todayInTokyo=()=>new Date(Date.now()+9*3600000).toISOString().slice(0,10);
 let selectedProject='';
+let selectedGoal='';
 let effortPeriod:'week'|'month'='week';
 let effortDate=todayInTokyo();
 let report:EffortReport|null=null;
@@ -31,22 +34,23 @@ const sidebarCollapsed=()=>!narrowScreen.matches&&sidebarPreference==='collapsed
 const savedSort=readPreference('note-sort');
 let noteSort:NoteSort=savedSort&&Object.hasOwn(noteSortLabels,savedSort)?savedSort as NoteSort:'updated-new';
 const locationParams=new URLSearchParams(location.search);
-const requestedWindow=kioskMode?null:locationParams.get('window');
+const readOnlyNotes=!kioskMode&&(location.pathname===notesReaderUrl()||locationParams.get('window')==='notes-viewonly');
+const requestedWindow=kioskMode?null:readOnlyNotes?'notes':locationParams.get('window');
 const windowView=requestedWindow==='notes'||requestedWindow==='focus'?requestedWindow:null;
 const linkedNote=kioskMode||windowView==='focus'?'':locationParams.get('note')||'';
 function linkedView(path:string) {
   const view=new URL(path,location.origin).searchParams.get('view');
-  return view==='notes'||view==='focus'||view==='settings'?view:'home';
+  return view==='goals'||view==='notes'||view==='focus'||view==='settings'?view:'home';
 }
 type CategoryFilter = {value:string}|null;
 type CategoryView = 'home'|'calendar'|'tasks'|'focus'|'kiosk';
 const categoryFilters: Record<CategoryView,CategoryFilter>={home:null,calendar:null,tasks:null,focus:null,kiosk:null};
 const expandedFolders=new Set<string>();
 let noteFolder:string|null=null;
-let pendingNote=linkedNote;
+let pendingNote=readOnlyNotes?'':linkedNote;
 let missingNote=false;
 let rich:RichEditor|undefined;let dragging=false;let boardMode=false;let calendarTrayOpen=true;
-let state=emptyState(), view:string=windowView??(linkedNote?'notes':linkedView(location.href)), selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId='', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
+let state=emptyState(), view:string=windowView??(linkedNote?'notes':linkedView(location.href)), selectedDate=new Date(), filter='all', search='', devices:Device[]=[], noteId=readOnlyNotes?linkedNote:'', timerOffset=0, authenticated=false, busy=false, lastSync=0, toastTimer=0, requestSeq=0;
 const globalSearch=workspaceSearch(openSearchResult,()=>palette.open());
 let timerSyncAt=0, syncFailed=false;
 const defaultTimerDraft=()=>({mode:'pomodoro',minutes:'',break_minutes:'',project_id:'',task_id:''});
@@ -54,21 +58,22 @@ const phases:Record<TimerPhase,string>={'focus':'集中','short-break':'短休�
 let timerDraft=defaultTimerDraft();
 const statusNames:Record<string,string>={todo:'未着手',doing:'進行中',done:'完了'};
 const priorityNames:Record<string,string>={low:'低',normal:'普通',high:'高'};
-const names:Record<string,string>={search:'横断検索',home:'ホーム',projects:'プロジェクト',calendar:'カレンダー',tasks:'タスク',notes:'ノート',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
-const glyph:Record<string,string>={home:'⌂',projects:'◫',calendar:'▦',tasks:'☑',notes:'▤',focus:'◷',kiosk:'▣',settings:'⚙'};
+const names:Record<string,string>={search:'横断検索',home:'ホーム',goals:'目標',projects:'プロジェクト',calendar:'カレンダー',tasks:'タスク',notes:'ノート',focus:'集中タイマー',kiosk:'Kiosk端末',settings:'設定'};
+const glyph:Record<string,string>={home:'⌂',goals:'◈',projects:'◫',calendar:'▦',tasks:'☑',notes:'▤',focus:'◷',kiosk:'▣',settings:'⚙'};
 const searchIcon='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>';
 const openWindowIcon='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5H5v14h14v-8M13 11l7-7m-6 0h6v6"/></svg>';
-if(windowView)document.title=names[windowView]+' | Personal Workspace';
+if(windowView)document.title=(readOnlyNotes?'ノート閲覧':names[windowView])+' | Personal Workspace';
 const appleKeyboard=/Mac|iPhone|iPad|iPod/.test(navigator.platform);
 const actionModifiers=appleKeyboard?'Ctrl+Shift+':'Alt+Shift+';
 const shortcuts=workspaceShortcuts(app,{
   ...names,
-  'new-task':'タスクを登録','new-event':'予定を登録','new-note':'ノートを作成','project-add':'プロジェクトを作成',
+  'goal-add':'目標を作成','project-add':'プロジェクトを作成','new-task':'タスクを登録','new-event':'予定を登録','new-note':'ノートを作成',
   'timer-toggle':'集中タイマーを開始・一時停止・再開',
   'notes-window':'ノートを別ウィンドウで開く','focus-window':'集中タイマーを別ウィンドウで開く',
+  'notes-viewonly':'ノート閲覧専用画面を開く',
   'command-palette':'コマンドパレット',
 },{
-  search:actionModifiers+'S','new-task':actionModifiers+'J','new-event':actionModifiers+'E',
+  search:actionModifiers+'S',goals:actionModifiers+'G','goal-add':actionModifiers+'B','new-task':actionModifiers+'J','new-event':actionModifiers+'E',
   'new-note':actionModifiers+'M','project-add':actionModifiers+'P','timer-toggle':actionModifiers+'F',
   'command-palette':appleKeyboard?'Meta+K':'Ctrl+K',
 },flash);
@@ -113,7 +118,7 @@ function logoutView(){
   globalSearch.reset();
   palette.close();
   timerDraft=defaultTimerDraft();
-  authenticated=false;kioskState=null;closeTrash();state=emptyState();report=null;selectedProject='';effortRequest++;
+  authenticated=false;kioskState=null;closeTrash();state=emptyState();report=null;selectedProject='';selectedGoal='';effortRequest++;
   app.innerHTML=`<main class="login"><div class="login-card">
     <header class="login-header"><img class="login-mark" src="/icon.svg" alt="" width="48" height="48"><div>
       <h1>${kioskMode?'端末を登録':'Personal Workspace'}</h1>${version?`<small>v${esc(version)}</small>`:''}
@@ -146,8 +151,8 @@ async function refresh(render=true){
       else playCompletedTimer(next.history,next.server_now);
     }
     const changed=!render&&(firstLogin||day(new Date(state.server_now))!==day(new Date(next.server_now))
-      ||JSON.stringify([state.tasks,state.events,state.notes,state.history,state.projects,state.task_series,state.timer_preferences,state.timer?.id,state.timer?.revision])
-      !==JSON.stringify([next.tasks,next.events,next.notes,next.history,next.projects,next.task_series,next.timer_preferences,next.timer?.id,next.timer?.revision]));
+      ||JSON.stringify([state.tasks,state.events,state.notes,state.history,state.goals,state.projects,state.task_series,state.timer_preferences,state.timer?.id,state.timer?.revision])
+      !==JSON.stringify([next.tasks,next.events,next.notes,next.history,next.goals,next.projects,next.task_series,next.timer_preferences,next.timer?.id,next.timer?.revision]));
     state=next;
     authenticated=true;
     openLinkedNote();
@@ -208,17 +213,36 @@ function syncSidebar(){
   toggle.title=label;
 }
 
+function keepNavItemVisible(sidebar:HTMLElement,nav:HTMLElement,active:HTMLElement|null){
+  if(!active)return;
+  const item=active.getBoundingClientRect();
+  if(narrowScreen.matches){
+    const bounds=nav.getBoundingClientRect();
+    nav.scrollLeft+=Math.max(0,item.right-bounds.right)+Math.min(0,item.left-bounds.left);
+  }else if(!sidebar.hidden){
+    const bounds=sidebar.getBoundingClientRect();
+    sidebar.scrollTop+=Math.max(0,item.bottom-bounds.bottom)+Math.min(0,item.top-bounds.top);
+  }
+}
+
 function renderApp(){
   if(!authenticated)return;
   if(kioskMode){renderKiosk();void vendor?.enhance(app);return;}
+  const oldSidebar=app.querySelector<HTMLElement>('.sidebar');
+  const oldNav=oldSidebar?.querySelector<HTMLElement>('.nav');
+  const sidebarScroll=oldSidebar?.scrollTop??0;
+  const navScroll=oldNav?.scrollLeft??0;
+  const previousView=oldNav?.querySelector<HTMLElement>('[aria-current]')?.dataset.id;
   const pages:Record<string,()=>string>={
-    home,projects:()=>renderProjects(state,selectedProject,report,effortPeriod,effortDate),calendar,tasks,
-    notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders,sort:noteSort}),
+    home,goals:()=>renderGoals(state,selectedGoal),projects:()=>renderProjects(state,selectedProject,report,effortPeriod,effortDate),calendar,tasks,
+    notes:()=>trashedNotes?renderTrash(trashedNotes):renderNotes({notes:state.notes,tasks:state.tasks,search,noteId,noteFolder,missingNote,expandedFolders,sort:noteSort,readOnly:readOnlyNotes}),
     focus,kiosk:devicePage,settings,
   };
-  const main=`<main class="main"><header class="topbar">
-    <div class="page-heading">${windowView?'':'<button type="button" id="sidebar-toggle" aria-controls="workspace-sidebar"><span aria-hidden="true">☰</span></button>'}<h1>${names[view]}</h1></div>
+  const main=`<main class="main${readOnlyNotes?' notes-reader':''}"><header class="topbar">
+    <div class="page-heading">${windowView?'':'<button type="button" id="sidebar-toggle" aria-controls="workspace-sidebar"><span aria-hidden="true">☰</span></button>'}<h1>${readOnlyNotes?'ノート閲覧':names[view]}</h1></div>
     <div class="header-actions"><span class="muted date-text">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'})}</span>
+    ${readOnlyNotes&&noteId?`<a class="secondary" href="${notesReaderUrl()}">ノート一覧</a>`:''}
+    ${readOnlyNotes?`<a class="secondary" href="/?${esc(new URLSearchParams(noteId?{note:noteId}:{view:'notes'}).toString())}">通常表示</a>`:''}
     ${!windowView&&(view==='notes'||view==='focus')?`<button type="button" class="header-icon" data-act="open-window" aria-label="別ウィンドウで開く" title="別ウィンドウで開く">${openWindowIcon}</button>`:''}
     <button data-act="refresh" title="更新" class="secondary">↻ 更新</button></div>
     </header>${pages[view]()}</main>`;
@@ -233,6 +257,13 @@ function renderApp(){
     <div class="side-bottom"><div class="connection"><span class="dot"></span> セルフホスト</div><button class="nav-item" data-act="logout">ログアウト</button></div>
     </aside>${main}</div>`;
   syncSidebar();
+  const sidebar=app.querySelector<HTMLElement>('.sidebar');
+  const nav=sidebar?.querySelector<HTMLElement>('.nav');
+  if(sidebar&&nav){
+    sidebar.scrollTop=sidebarScroll;
+    nav.scrollLeft=navScroll;
+    if(view!==previousView)keepNavItemVisible(sidebar,nav,nav.querySelector('[aria-current]'));
+  }
   updateClock();
   if(view==='settings')renderNotifications();
   void vendor?.enhance(app);
@@ -357,7 +388,7 @@ function timerPreferencesForm(){
     <button class="primary">タイマー設定を保存</button></form>`;
 }
 function settings(){
-  return `<section class="panel"><h2>ポモドーロ設定</h2>${timerPreferencesForm()}</section>${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONにはタスク、予定、ノート、タイマー履歴が含まれます。DBバックアップとは別の機能です。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p><div class="mobile-logout">${button('ログアウト','logout')}</div></section>`;
+  return `${appearanceSettings()}<section class="panel"><h2>ポモドーロ設定</h2>${timerPreferencesForm()}</section>${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONには目標、プロジェクト、タスク、予定、ノート、タイマー履歴が含まれます。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p><div class="mobile-logout">${button('ログアウト','logout')}</div></section>`;
 }
 function kioskMonth(events:DisplayEvent[]){const d=new Date(),first=new Date(d.getFullYear(),d.getMonth(),1),last=new Date(d.getFullYear(),d.getMonth()+1,0);let cells=['日','月','火','水','木','金','土'].map(x=>`<span class="mini-week">${x}</span>`).join('');for(let i=0;i<first.getDay();i++)cells+='<span></span>';for(let i=1;i<=last.getDate();i++){const x=new Date(d.getFullYear(),d.getMonth(),i),has=dayEvents(day(x),events).length>0;cells+=`<span class="mini-day ${i===d.getDate()?'mini-today':''} ${has?'mini-has-event':''}">${i}</span>`;}return `<section class="panel kiosk-month"><div class="panel-head"><h2>${d.getMonth()+1}月のカレンダー</h2></div><div class="mini-calendar">${cells}</div><p class="small muted">下線：公開済みの予定あり</p></section>`;}
 function renderKiosk(){if(!kioskState)return;const events=categoryRows(kioskState.events,'kiosk'),tasks=categoryRows(kioskState.tasks,'kiosk'),es=dayEvents(today(),events);app.innerHTML=`<main class="kiosk-screen"><header class="kiosk-head"><div><p class="eyebrow">PERSONAL WORKSPACE / ${esc(kioskState.device.name||'KIOSK')}</p><h1 id="clock">${new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'})}</h1><p id="clock-date">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</p></div><div><span id="sync-status" class="pill">同期済み</span> ${button('全画面','fullscreen','','ghost')} ${button('解除画面','kiosk-logout','','ghost')}</div></header><div class="view-tools">${categoryFilter('kiosk',[...state.events,...state.tasks])}</div><div class="dashboard kiosk-grid">${kioskMonth(events)}<section class="panel"><div class="panel-head"><h2>今日の予定</h2><span class="pill">${es.length} 件</span></div>${es.map(e=>eventRow(e,false)).join('')||empty('表示対象の予定はありません')}</section><section class="panel"><div class="panel-head"><h2>タスク</h2><span class="pill">${tasks.length} 件</span></div>${tasks.slice(0,12).map(t=>taskRow(t,false)).join('')||empty('表示対象のタスクはありません')}</section><section class="panel kiosk-notes"><div class="panel-head"><h2>備忘録</h2></div><div class="kiosk-note-grid">${kioskState.notes.map(n=>`<article><h3>${esc(n.title)}</h3><div class="markdown">${markdown(n.content)}</div>${!vendor?'<p class="muted small">簡易プレビュー：リッチ編集・Mermaid・数式を使用するには npm run build が必要です。</p>':''}</article>`).join('')||empty('表示対象のノートはありません')}</div></section></div><footer>閲覧専用 ・ 15秒ごとに更新 ・ 最終同期 ${new Date(lastSync).toLocaleTimeString('ja-JP')}</footer></main>`;}
@@ -416,6 +447,7 @@ async function navigate(next:string){
     globalSearch.open();
     return;
   }
+  if(view!==next)window.scrollTo(0,0);
   view=next;
   closeTrash();
   filter='all';
@@ -450,15 +482,23 @@ async function changeTimer(action:string){
   }
 }
 
-async function runWorkspaceAction(action:string,date=''){
+async function runWorkspaceAction(action:string,contextId=''){
   if(action==='command-palette')palette.open();
   else if(action==='notes-window')openWorkspaceWindow('notes');
+  else if(action==='notes-viewonly'){
+    location.assign(notesReaderUrl(view==='notes'?app.querySelector<HTMLButtonElement>('.note-row.chosen')?.dataset.id:undefined));
+  }
   else if(action==='focus-window')openWorkspaceWindow('focus');
   else if(action==='new-task')editor('tasks');
-  else if(action==='new-event')editor('events','',date);
+  else if(action==='new-event')editor('events','',contextId);
   else if(action==='new-note')editor('notes');
+  else if(action==='goal-add'){
+    dialog.innerHTML=goalForm();
+    dialog.showModal();
+  }
   else if(action==='project-add'){
-    dialog.innerHTML=projectForm();
+    const goal=view==='goals'?(state.goals.find(goal=>goal.id===(contextId||selectedGoal))??state.goals[0]):undefined;
+    dialog.innerHTML=projectForm(state.goals,undefined,goal?.id);
     dialog.showModal();
   }else if(action==='timer-toggle'){
     void prepareTimerSound();
@@ -468,7 +508,7 @@ async function runWorkspaceAction(action:string,date=''){
 }
 
 async function openSearchResult(kind:string,id:string){
-  if(kind!=='tasks'&&kind!=='events'&&kind!=='notes'&&kind!=='projects')return;
+  if(kind!=='tasks'&&kind!=='events'&&kind!=='notes'&&kind!=='projects'&&kind!=='goals')return;
   if(!state[kind].some(item=>item.id===id))await refresh(false);
   if(!authenticated||!globalSearch.isOpen())return;
   if(!state[kind].some(item=>item.id===id))throw Error('項目が見つかりません。もう一度検索してください');
@@ -484,16 +524,23 @@ async function openSearchResult(kind:string,id:string){
     noteFolder=null;
     missingNote=false;
     search='';
-  }else{
+  }else if(kind==='projects'){
     selectedProject=id;
+  }else{
+    selectedGoal=id;
   }
   renderApp();
   if(kind==='projects')await loadEffort();
 }
 
-narrowScreen.addEventListener('change',syncSidebar);
+narrowScreen.addEventListener('change',()=>{
+  syncSidebar();
+  const sidebar=app.querySelector<HTMLElement>('.sidebar');
+  const nav=sidebar?.querySelector<HTMLElement>('.nav');
+  if(sidebar&&nav)keepNavItemVisible(sidebar,nav,nav.querySelector('[aria-current]'));
+});
 document.addEventListener('keydown',async event=>{
-  if(kioskMode||!authenticated||dialog.open||globalSearch.isOpen()||palette.isOpen())return;
+  if(kioskMode||readOnlyNotes||!authenticated||dialog.open||globalSearch.isOpen()||palette.isOpen())return;
   const action=shortcuts.keydown(event,command=>!windowView||command===(windowView==='notes'?'new-note':'timer-toggle'));
   if(!action)return;
   try{await runWorkspaceAction(action);}
@@ -526,6 +573,7 @@ app.addEventListener('click',async event=>{
 });
 app.addEventListener('change',event=>{
   const element=event.target as HTMLSelectElement;
+  if(element.id==='workspace-theme')changeTheme(element.value);
   if(element.name==='note-sort'&&Object.hasOwn(noteSortLabels,element.value)){
     noteSort=element.value as NoteSort;
     savePreference('note-sort',noteSort);
@@ -539,14 +587,38 @@ app.addEventListener('change',event=>{
 });
 document.addEventListener('click',async ev=>{const el=(ev.target as HTMLElement).closest<HTMLElement>('[data-act]');if(!el||!el.dataset.act)return;const a=el.dataset.act,id=el.dataset.id||'';try{if(a==='board-mode'){boardMode=!boardMode;filter='all';renderApp();}else if(a==='schedule-task'){editor('events','',today(),id);}else if(a==='rich-mode'){if(!vendor)throw Error('リッチエディタには npm ci と npm run build が必要です');if(!rich){const source=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;if(/```(?:mermaid|math)|\$/.test(source.value)&&!confirm('数式・図などの特殊なMarkdownは変換で書式が変わる可能性があります。続けますか？'))return;const host=dialog.querySelector<HTMLElement>('#rich-editor')!;host.hidden=false;rich=vendor.createEditor(host,source.value);dialog.querySelector<HTMLElement>('#source-editor')!.hidden=true;}}else if(a==='source-mode'){syncRich();}else if(a==='md-format'){syncRich();const el=dialog.querySelector<HTMLTextAreaElement>('[name=content]')!;const picked=el.value.slice(el.selectionStart,el.selectionEnd);const samples:Record<string,string>={bold:'**'+(picked||'太字')+'**',heading:'\n## '+(picked||'見出し')+'\n',table:'\n| 項目 | 内容 |\n| --- | --- |\n| A | B |\n',mermaid:'\n```mermaid\nflowchart TD\n  A[開始] --> B[完了]\n```\n',math:'$'+(picked||'E=mc^2')+'$'};el.setRangeText(samples[id],el.selectionStart,el.selectionEnd,'end');el.dispatchEvent(new Event('input',{bubbles:true}));el.focus();}else if(a==='open-note-history'){await showHistory(id);}else if(a==='note-history'){if(!confirm('未保存の本文変更は破棄して履歴を開きますか？'))return;await showHistory(id);}else if(a==='history-back'){dialog.close();editor('notes',id);}else if(a==='restore-note'){const [nid,rev,version]=id.split(':');if(confirm('この履歴を新しいバージョンとして復元しますか？')){await api(`/notes/${nid}/revisions/${rev}`,'POST',{version:Number(version)});dialog.close();await refresh();flash('復元しました');}}else if(a==='delete-attachment'){const [nid,aid]=id.split(':');if(confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')){await api(`/notes/${nid}/attachments/${aid}`,'DELETE');await loadAttachments(nid);}}else if(a==='nav'){
   await navigate(id);
+}else if(a==='goal-select'){
+  selectedGoal=id;
+  renderApp();
+  app.querySelector<HTMLButtonElement>('[data-act="goal-select"][aria-pressed="true"]')?.focus();
+}else if(a==='goal-add'){
+  await runWorkspaceAction(a);
+}else if(a==='goal-edit'){
+  const goal=state.goals.find(goal=>goal.id===id);
+  if(!goal)return;
+  dialog.innerHTML=goalForm(goal);
+  dialog.showModal();
+}else if(a==='goal-remove'){
+  if(!confirm('目標を削除しますか？ プロジェクトは未所属になります。'))return;
+  await api('/goals/'+id,'DELETE');
+  dialog.close();
+  await refresh();
+}else if(a==='goal-open-project'){
+  selectedProject=id;
+  await navigate('projects');
+}else if(a==='project-open-goal'){
+  selectedGoal=id;
+  await navigate('goals');
 }else if(a==='project-select'){
   selectedProject=id;
   renderApp();
   app.querySelector<HTMLButtonElement>('[data-act="project-select"][aria-pressed="true"]')?.focus();
 }else if(a==='project-add'){
-  await runWorkspaceAction(a);
+  await runWorkspaceAction(a,id);
 }else if(a==='project-edit'){
-  dialog.innerHTML=projectForm(state.projects.find(project=>project.id===id));
+  const project=state.projects.find(project=>project.id===id);
+  if(!project)return;
+  dialog.innerHTML=projectForm(state.goals,project);
   dialog.showModal();
 }else if(a==='project-remove'){
   if(!confirm('プロジェクトを削除しますか？ 関連データは未所属になります。'))return;
@@ -627,6 +699,19 @@ document.addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.tar
     selectedProject=created.id;
   }
   dialog.close();
+  await refresh();
+  flash('保存しました');
+}else if(f.id==='goal-form'){
+  const id=f.dataset.id;
+  const payload={...data,due_date:data.due_date||null};
+  if(id){
+    await api('/goals/'+id,'PUT',payload);
+    selectedGoal=id;
+  }else{
+    selectedGoal=(await api<{id:string}>('/goals','POST',payload)).id;
+  }
+  dialog.close();
+  await navigate('goals');
   await refresh();
   flash('保存しました');
 }else if(f.id==='series-form'){

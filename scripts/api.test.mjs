@@ -51,6 +51,8 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     assert.equal(spec.openapi,'3.1.1');
     assert.equal(spec.info.version,version);
     assert.deepEqual(spec.paths['/api/search'].get.security,[{adminSession:[]}]);
+    assert.deepEqual(spec.paths['/api/goals'].post.security,[{adminSession:[],mutationHeader:[]}]);
+    assert.equal((await fetchFixture(base+'/window=notes-viewonly?note=abcdef01')).status,200);
     assert.deepEqual(spec.paths['/api/timer/action'].post.security,[{adminSession:[],mutationHeader:[]}]);
     assert.equal(spec.paths['/api/notifications/devices/{id}/test'].post.responses[202].description,'Accepted');
     const foreignOrigin=await fetchFixture(base+'/api/login',{method:'POST',headers:{
@@ -130,9 +132,20 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     const searchEvent=(await req('/events','POST',{...event,title:'検索対象',description:'横断100%_'},admin,201)).j.id;
     const searchNote=(await req('/notes','POST',{title:'検索対象',tags:'横断100%_'},admin,201)).j.id;
     const searchProject=(await req('/projects','POST',{name:'横断100%_ 案件'},admin,201)).j.id;
+    const goal={title:'横断100%_ 目標',description:'関連プロジェクトの目標',due_date:'2027-03-31',status:'doing'};
+    const goalId=(await req('/goals','POST',goal,admin,201)).j.id;
+    await req('/goals','GET',undefined,displaySession,401);
+    await req('/goals','POST',{...goal,due_date:'2027-02-29'},admin,400);
+    await req('/goals/'+goalId,'PUT',{...goal,status:'done'});
+    await req('/projects/'+searchProject,'PUT',{name:'横断100%_ 案件',goal_id:'missing'},admin,400);
+    await req('/projects/'+searchProject,'PUT',{name:'横断100%_ 案件',goal_id:goalId});
+    await req('/projects/'+searchProject,'PUT',{name:'横断100%_ 案件（更新）'});
+    assert.equal((await req('/export')).j.goals.find(row=>row.id===goalId).status,'done');
+    assert.equal((await req('/state')).j.projects.find(row=>row.id===searchProject).goal_id,goalId);
     const similar=(await req('/notes','POST',{title:'横断100A1'},admin,201)).j.id;
     assert.deepEqual(new Set((await req(find('all'))).j.results.map(hit=>hit.id)),
-      new Set([searchTask,searchEvent,searchNote,searchProject]));
+      new Set([searchTask,searchEvent,searchNote,searchProject,goalId]));
+    assert.deepEqual((await req(find('goals'))).j.results.map(hit=>hit.id),[goalId]);
     assert.deepEqual((await req(find('events'))).j.results.map(hit=>hit.id),[searchEvent]);
     await req(find('all'),'GET',undefined,displaySession,401);
     await req(find('all'),'GET',undefined,'',401);
@@ -146,7 +159,6 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     }
     await req('/tasks/'+searchTask,'DELETE');
     await req('/events/'+searchEvent,'DELETE');
-    await req('/projects/'+searchProject,'DELETE');
     await stop();
     if(!postgres){
       const backupDir=join(dir,'backups');
@@ -180,7 +192,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');
@@ -188,6 +200,11 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     assert.deepEqual((await req('/notes/trash')).j,[]);
     assert.equal((await req('/kiosk/state','GET',undefined,displaySession)).j.notes[0].id,nid);
     const persisted=(await req('/state')).j;
+    assert.equal(persisted.goals.find(goal=>goal.id===goalId).status,'done');
+    assert.equal(persisted.projects.find(project=>project.id===searchProject).goal_id,goalId);
+    await req('/goals/'+goalId,'DELETE');
+    assert.equal((await req('/projects')).j.find(project=>project.id===searchProject).goal_id,null);
+    await req('/projects/'+searchProject,'DELETE');
     assert.equal(persisted.notes[0].version,3);
     assert.equal(persisted.events.find(e=>e.id===eid).repeat_rule,'weekly');
     assert.equal(persisted.events.find(e=>e.id===eid).category,'公開カテゴリ');

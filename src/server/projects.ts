@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Queries } from '../database/connection.ts';
 import type { Project } from '../shared/models.js';
+import { goalId } from './goals.ts';
 import { body, fail, json, type RequestContext } from './http.ts';
 import { now } from './security.ts';
 import { text } from './validation.ts';
@@ -23,9 +24,10 @@ export async function projects({db,req,res,p,m}:RequestContext){
     const input=await body(req);
     const id=randomUUID();
     const timestamp=now();
-    await db.run('INSERT INTO projects (id,name,description,created_at,updated_at) VALUES (?,?,?,?,?)',[
-      id,text(input.name,100,true),text(input.description,5000),timestamp,timestamp,
-    ]);
+    await db.transaction(async tx=>tx.run(
+      'INSERT INTO projects (id,name,description,created_at,updated_at,goal_id) VALUES (?,?,?,?,?,?)',
+      [id,text(input.name,100,true),text(input.description,5000),timestamp,timestamp,await goalId(tx,input.goal_id)],
+    ));
     return json(res,{id},201);
   }
   const match=p.match(/^\/api\/projects\/([a-f0-9-]+)$/);
@@ -33,9 +35,15 @@ export async function projects({db,req,res,p,m}:RequestContext){
   const id=match[1];
   if(m==='PUT'){
     const input=await body(req);
-    const changed=await db.run('UPDATE projects SET name=?,description=?,updated_at=? WHERE id=?',[
-      text(input.name,100,true),text(input.description,5000),now(),id,
-    ]);
+    const changed=await db.transaction(async tx=>{
+      const fields=[text(input.name,100,true),text(input.description,5000),now()];
+      if(!Object.hasOwn(input,'goal_id')){
+        return tx.run('UPDATE projects SET name=?,description=?,updated_at=? WHERE id=?',[...fields,id]);
+      }
+      return tx.run('UPDATE projects SET name=?,description=?,updated_at=?,goal_id=? WHERE id=?',[
+        ...fields,await goalId(tx,input.goal_id),id,
+      ]);
+    });
     if(!changed)fail(404,'プロジェクトが存在しません');
     return json(res,{ok:true});
   }

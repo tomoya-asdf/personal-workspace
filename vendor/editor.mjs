@@ -5,6 +5,7 @@ import mermaid from 'mermaid';
 import DOMPurify from 'dompurify';
 import Editor from '@toast-ui/editor';
 import '@toast-ui/editor/dist/toastui-editor.css';
+import '@toast-ui/editor/dist/theme/toastui-editor-dark.css';
 const md=new MarkdownIt({html:false,linkify:false,breaks:true});
 const safeAttachment=/^\/api\/attachments\/[a-f0-9-]+(?:\?download=1)?$/;
 md.validateLink=(url)=>safeAttachment.test(url)||/^(https?:\/\/|mailto:|#)/i.test(url);
@@ -23,4 +24,4 @@ mermaid.initialize({startOnLoad:false,securityLevel:'strict',flowchart:{htmlLabe
 let serial=0,queue=Promise.resolve();
 export function renderMarkdown(s){return md.render(s||'');}
 export async function enhance(root){for(const node of root.querySelectorAll('.mermaid-source:not([data-rendering])')){node.dataset.rendering='1';const source=node.textContent||'';queue=queue.then(async()=>{if(!node.isConnected)return;try{if(source.length>20000||/%%\{|^\s*---\s*$|\bclick\s/im.test(source))throw Error('設定・リンク付き図は非対応');const result=await mermaid.render('workspace-diagram-'+(++serial),source);if(!node.isConnected)return;const box=document.createElement('div');box.className='mermaid-diagram';box.innerHTML=DOMPurify.sanitize(result.svg,{USE_PROFILES:{svg:true,svgFilters:true},FORBID_TAGS:['foreignObject','a','script'],FORBID_ATTR:['href','xlink:href']});node.replaceWith(box);}catch{node.classList.add('diagram-error');node.title='図の描画に失敗しました。Markdown原文を表示しています。';}});}return queue;}
-export function createEditor(el,initialValue){return new Editor({el,initialValue,initialEditType:'wysiwyg',hideModeSwitch:true,height:'360px',usageStatistics:false,autofocus:false,toolbarItems:[['heading','bold','italic','strike'],['hr','quote'],['ul','ol','task','indent','outdent'],['table','link'],['code','codeblock']],customHTMLSanitizer:html=>DOMPurify.sanitize(html,{FORBID_TAGS:['script','iframe','object','embed','style'],FORBID_ATTR:['srcset','data-act','data-id']})});}
+export function createEditor(el,initialValue){return new Editor({el,initialValue,theme:document.documentElement.dataset.theme,initialEditType:'wysiwyg',hideModeSwitch:true,height:'360px',usageStatistics:false,autofocus:false,toolbarItems:[['heading','bold','italic','strike'],['hr','quote'],['ul','ol','task','indent','outdent'],['table','link'],['code','codeblock']],customHTMLSanitizer:html=>DOMPurify.sanitize(html,{FORBID_TAGS:['script','iframe','object','embed','style'],FORBID_ATTR:['srcset','data-act','data-id']})});}

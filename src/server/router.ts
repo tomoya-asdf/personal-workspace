@@ -3,6 +3,7 @@ import type { Db } from '../database/connection.ts';
 import { version } from '../version.ts';
 import { devices, kiosk } from './devices.ts';
 import { effort } from './effort.ts';
+import { goals } from './goals.ts';
 import { fail, HttpError, json } from './http.ts';
 import { notes } from './notes.ts';
 import { notificationRoutes, type PushConfig } from './notifications.ts';
@@ -17,7 +18,7 @@ import { staticPage } from './static.ts';
 import { taskSeries } from './task-series.ts';
 import { timer } from './timer.ts';
 
-const routes=[stateRoutes,searchRoutes,notes,records,timer,devices,projects,taskSeries,effort,notificationRoutes];
+const routes=[stateRoutes,searchRoutes,notes,records,timer,devices,goals,projects,taskSeries,effort,notificationRoutes];
 
 export function requestHandler(db:Db,password:string,push:PushConfig|null){
   const origin=configuredOrigin();

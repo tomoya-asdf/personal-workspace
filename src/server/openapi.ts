@@ -25,6 +25,7 @@ const limited=(maxLength:number)=>({type:'string',maxLength});
 const range=(minimum:number,maximum:number)=>({type:'integer',minimum,maximum});
 const priority=choices('low','normal','high');
 const taskStatus=choices('todo','doing','done');
+const goalFields={title:limited(200),description:limited(5000),due_date:{type:['string','null'],format:'date'},status:taskStatus};
 const taskFields={title:limited(200),description:str,priority,category:limited(100),project_id:nullableId,estimate_minutes:range(0,100000)};
 const repeat=choices('daily','weekly','monthly');
 const timerPhase=choices('focus','short-break','long-break','single-break');
@@ -39,7 +40,8 @@ const schemas={
   Task:object({...baseRecord,...taskFields,status:taskStatus,progress:int}),
   Event:object({...baseRecord,start_at:str,end_at:str,all_day:{enum:[0,1]},category:str}),
   Note:object({...baseRecord,content:str,folder:str,tags:str,version:int}),
-  Project:object({id,name:str,description:str,created_at:dateTime,updated_at:dateTime}),
+  Project:object({id,name:str,description:str,goal_id:nullableId,created_at:dateTime,updated_at:dateTime}),
+  Goal:object({id,...goalFields,created_at:dateTime,updated_at:dateTime}),
   TaskSeries:object({id,...taskFields,first_due_date:date,repeat_rule:repeat,enabled:{enum:[0,1]}}),
   Timer:object({id,phase:timerPhase,next_phase:{anyOf:[timerPhase,{type:'null'}]},revision:int,
     status:choices('running','paused'),duration_seconds:int,elapsed_seconds:int,completed_focus_rounds:int,prior_focus_seconds:int}),
@@ -47,7 +49,7 @@ const schemas={
 };
 const activeTimer={anyOf:[ref('Timer'),{type:'null'}]};
 const watched={timer:activeTimer,server_now:dateTime,recorded_focus_seconds:int};
-const state=object({...watched,projects:array(ref('Project')),task_series:array(ref('TaskSeries')),
+const state=object({...watched,goals:array(ref('Goal')),projects:array(ref('Project')),task_series:array(ref('TaskSeries')),
   tasks:array(ref('Task')),events:array(ref('Event')),notes:array(ref('Note')),history:array(object()),
   timer_preferences:object(timerPreferences)});
 const errorDescriptions:Record<number,string>={
@@ -104,10 +106,10 @@ add('get','/api/state','Read workspace state',{output:state});
 add('get','/api/watch','Read CLI watch state',{output:object({...watched,tasks:array(object({id,title:str,due_date:date,status:taskStatus})),
   events:array(object()),history:array(object())})});
 add('get','/api/export','Export workspace data as JSON',{output:object({format:{const:'personal-workspace/2'},
-  exported_at:dateTime,projects:array(ref('Project')),tasks:array(ref('Task')),events:array(ref('Event')),notes:array(ref('Note')),
+  exported_at:dateTime,goals:array(ref('Goal')),projects:array(ref('Project')),tasks:array(ref('Task')),events:array(ref('Event')),notes:array(ref('Note')),
   task_series:array(ref('TaskSeries')),attachments:array(attachment),note_revisions:array(object()),timer_sessions:array(object()),
   timer_cycles:array(object()),timer_preferences:object(timerPreferences)})});
-add('get','/api/search','Search tasks, events, notes and projects',{
+add('get','/api/search','Search goals, projects, tasks, events and notes',{
   params:[query('q',{type:'string',minLength:1,maxLength:120},true),query('kind',{...choices('all',...searchKinds),default:'all'})],
   output:object({results:{type:'array',items:ref('SearchHit'),maxItems:40},has_more:bool}),errors:[400],
 });
@@ -148,7 +150,13 @@ add('get','/api/kiosk/state','Read published kiosk data',{scope:'kiosk',output:o
   tasks:array(object()),notes:array(object()),server_now:dateTime})});
 add('post','/api/kiosk/logout','Revoke the current kiosk device',{scope:'public'});
 
-const project=object({name:limited(100),description:limited(5000)},['name']);
+const goal=object(goalFields,['title']);
+add('get','/api/goals','List goals',{output:array(ref('Goal'))});
+add('post','/api/goals','Create a goal',{input:goal,output:created,status:201});
+add('put','/api/goals/{id}','Update a goal',{input:goal,errors:[404]});
+add('delete','/api/goals/{id}','Delete a goal and unlink its projects',{errors:[404]});
+
+const project=object({name:limited(100),description:limited(5000),goal_id:nullableId},['name']);
 add('get','/api/projects','List projects',{output:array(ref('Project'))});
 add('post','/api/projects','Create a project',{input:project,output:created,status:201});
 add('put','/api/projects/{id}','Update a project',{input:project,errors:[404]});

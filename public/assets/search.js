@@ -1,6 +1,6 @@
 import { api, errorMessage } from './api.js';
 import { esc } from './format.js';
-const labels = { tasks: 'タスク', events: '予定', notes: 'ノート', projects: 'プロジェクト' };
+const labels = { goals: '目標', projects: 'プロジェクト', tasks: 'タスク', events: '予定', notes: 'ノート' };
 export function workspaceSearch(openResult, openPalette) {
     const host = document.createElement('dialog');
     host.id = 'workspace-search';

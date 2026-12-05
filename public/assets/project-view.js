@@ -2,13 +2,14 @@ import { button, empty, esc } from './format.js';
 export function projectPicker(projects, selected) {
     return `<label>プロジェクト<select name="project_id"><option value="">未所属</option>${projects.map(project => `<option value="${esc(project.id)}" ${project.id === selected ? 'selected' : ''}>${esc(project.name)}</option>`).join('')}</select></label>`;
 }
-export function projectForm(project) {
+export function projectForm(goals, project, goalId = project?.goal_id) {
     return `<form id="project-form" data-id="${esc(project?.id)}">
     <div class="dialog-head"><h2>${project ? 'プロジェクトを編集' : 'プロジェクトを追加'}</h2>
       ${button('閉じる', 'close-dialog')}</div>
     <div class="dialog-body">
       <label>プロジェクト名<input name="name" value="${esc(project?.name)}" required maxlength="100"></label>
       <label>説明<textarea name="description" rows="4" maxlength="5000">${esc(project?.description)}</textarea></label>
+      <label>上位目標<select name="goal_id"><option value="">未所属</option>${goals.map(goal => `<option value="${esc(goal.id)}" ${goalId === goal.id ? 'selected' : ''}>${esc(goal.title)}</option>`).join('')}</select></label>
     </div>
     <div class="dialog-actions">${project ? button('削除', 'project-remove', project.id, 'danger') : ''}
       <span class="grow"></span><button class="primary">保存</button></div>
@@ -19,7 +20,8 @@ function linkedRecords(state, project) {
     const events = state.events.filter(event => event.project_id === project.id);
     const notes = state.notes.filter(note => note.project_id === project.id);
     const work = state.history.filter(session => session.project_id === project.id && session.kind === 'focus').slice(0, 10);
-    return `<section class="panel"><div class="panel-head"><h2>${esc(project.name)}</h2>
+    const goal = state.goals.find(goal => goal.id === project.goal_id);
+    return `<section class="panel"><div class="panel-head"><div>${goal ? button('↑ ' + esc(goal.title), 'project-open-goal', goal.id, 'ghost') : ''}<h2>${esc(project.name)}</h2></div>
     <div class="row">${button('プロジェクトを編集', 'project-edit', project.id)}${button('ポモドーロを開始', 'start-project-focus', project.id)}</div>
     </div>${project.description ? `<p class="project-description">${esc(project.description)}</p>` : ''}
     <div class="project-records">

@@ -60,6 +60,100 @@ test('clears the password after a failed login and allows retrying', async ({pag
   await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
 });
 
+test('keeps mobile tabs at the top and scrolls the desktop sidebar independently', async ({page}) => {
+  await page.setViewportSize({width:390,height:700});
+  await page.goto('/?view=settings');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const sidebar=page.locator('#workspace-sidebar');
+  const nav=page.getByRole('navigation',{name:'メインメニュー'});
+  await expect(sidebar).toBeVisible();
+  await page.evaluate(()=>window.scrollTo(0,350));
+  expect(await page.evaluate(()=>window.scrollY)).toBeGreaterThan(200);
+  expect((await sidebar.boundingBox()).y).toBeCloseTo(0,0);
+  expect(await nav.evaluate(el=>el.scrollWidth)).toBeGreaterThan(await nav.evaluate(el=>el.clientWidth));
+  const goals=nav.getByRole('button',{name:'目標',exact:true});
+  const projects=nav.getByRole('button',{name:'プロジェクト',exact:true});
+  expect((await goals.boundingBox()).x).toBeLessThan((await projects.boundingBox()).x);
+
+  await page.setViewportSize({width:1280,height:350});
+  await page.evaluate(()=>window.scrollTo(0,0));
+  await sidebar.hover();
+  await page.mouse.wheel(0,480);
+  await expect.poll(()=>sidebar.evaluate(el=>el.scrollTop)).toBeGreaterThan(100);
+  expect(await page.evaluate(()=>window.scrollY)).toBe(0);
+  await expect(sidebar.getByRole('button',{name:'ログアウト',exact:true})).toBeInViewport();
+  const scrollTop=await sidebar.evaluate(el=>el.scrollTop);
+  const before=await sidebar.elementHandle();
+  await page.locator('[data-act="refresh"]').click();
+  await page.waitForFunction(el=>el&&!el.isConnected,before);
+  expect(await sidebar.evaluate(el=>el.scrollTop)).toBe(scrollTop);
+});
+
+test('creates a goal with its own project and links both directions', async ({page}) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const nav=page.getByRole('navigation',{name:'メインメニュー'});
+  const goals=nav.getByRole('button',{name:'目標',exact:true});
+  await expect(goals).toBeVisible();
+  const projectTab=nav.getByRole('button',{name:'プロジェクト',exact:true});
+  expect((await goals.boundingBox()).y).toBeLessThan((await projectTab.boundingBox()).y);
+
+  const modifiers=await page.evaluate(()=>/Mac|iPhone|iPad|iPod/.test(navigator.platform)?'Control+Shift+':'Alt+Shift+');
+  await page.keyboard.press(modifiers+'B');
+  const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('目標名').fill('Web目標テスト');
+  await dialog.getByLabel('期限').fill('2027-03-31');
+  await dialog.getByLabel('状態').selectOption('doing');
+  await dialog.getByRole('button',{name:'保存'}).click();
+  const goalHeading=page.getByRole('heading',{name:'Web目標テスト',exact:true});
+  await expect(goalHeading).toBeVisible();
+  await page.getByRole('button',{name:'＋ プロジェクト追加'}).click();
+  await expect(dialog.getByLabel('上位目標').locator('option:checked')).toHaveText('Web目標テスト');
+  await dialog.getByLabel('プロジェクト名').fill('関連プロジェクトテスト');
+  await dialog.getByRole('button',{name:'保存'}).click();
+  await page.getByRole('button',{name:'関連プロジェクトテスト',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'関連プロジェクトテスト',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'↑ Web目標テスト',exact:true}).click();
+  await expect(goalHeading).toBeVisible();
+});
+
+test('opens the selected note for reading and remembers the theme', async ({page}) => {
+  await page.emulateMedia({colorScheme:'dark'});
+  await page.goto('/?view=settings');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const html=page.locator('html');
+  const theme=page.getByLabel('カラーモード');
+  await expect(html).toHaveAttribute('data-theme','dark');
+  await theme.selectOption('light');
+  await expect(html).toHaveAttribute('data-theme','light');
+  await theme.selectOption('dark');
+  await page.emulateMedia({colorScheme:'light'});
+  await page.reload();
+  await expect(theme).toHaveValue('dark');
+  await expect(html).toHaveCSS('color-scheme','dark');
+
+  const note=await page.request.post('/api/notes',{headers:{'X-Workspace':'1'},
+    data:{title:'閲覧専用ノートのテスト',content:'## 表示される本文'}});
+  expect(note.status()).toBe(201);
+  const {id}=await note.json();
+  await page.goto('/?note='+id);
+  await page.getByRole('link',{name:'閲覧専用で開く'}).click();
+  await expect(page).toHaveURL(new RegExp('/window=notes-viewonly\\?note='+id+'$'));
+  await expect(page.getByRole('heading',{name:'表示される本文'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'編集',exact:true})).toHaveCount(0);
+  const modifiers=await page.evaluate(()=>/Mac|iPhone|iPad|iPod/.test(navigator.platform)?'Control+Shift+':'Alt+Shift+');
+  await page.keyboard.press(modifiers+'M');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('link',{name:'ノート一覧'}).click();
+  await page.getByRole('link',{name:/閲覧専用ノートのテスト/}).click();
+  await expect(page.getByRole('heading',{name:'閲覧専用ノートのテスト'})).toBeVisible();
+  await page.getByRole('link',{name:'通常表示'}).click();
+  await expect(page.getByRole('button',{name:'編集',exact:true})).toBeVisible();
+});
+
 test('keeps the note and timer popups dedicated to their own features', async ({page,context}) => {
   await page.goto('/');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');
