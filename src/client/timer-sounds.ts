@@ -1,80 +1,139 @@
-import type { ActiveTimer, TimerSession } from '../shared/models.js';
+import type { ActiveTimer, TimerSession, TimerSounds } from '../shared/models.js';
 import { api } from './api.js';
-import { readPreference, savePreference } from './preferences.js';
+import { readPreference } from './preferences.js';
 
 const labels = {start:'開始',focus:'集中終了',short:'短休憩・単発休憩の終了',long:'長休憩の終了',tick:'毎秒のチック音'} as const;
-const tones = {off:'なし',bell:'ベル',chime:'チャイム',clock:'古時計'} as const;
+const tones = {off:'なし',bell:'ベル',chime:'チャイム',clock:'古時計','high-tick':'高音チック'} as const;
 type Phase = keyof typeof labels;
 type Tone = keyof typeof tones;
 const choices = Object.keys(labels) as Phase[];
 const completionChoices=['focus','short','long'] as const;
-const preferences = Object.fromEntries(choices.map(phase=>[phase,readTone(readPreference('timer-sound.'+phase))])) as Record<Phase,Tone>;
+const off:TimerSounds={start:'off',focus:'off',short:'off',long:'off',tick:'off'};
+let preferences:TimerSounds=off;
+let saving=false, initializing=false;
 let audio:AudioContext|undefined;
+const buffers=new Map<string,AudioBuffer>();
+const loading=new Map<string,Promise<void>>();
 type Completion=Pick<TimerSession,'id'|'kind'|'break_type'|'ended_at'>;
 const observed=new Map<string,number>();
 const recentMs=20_000;
 let activeSince=Infinity, session=0, polling=false;
 let lastTick:{segment:string;remaining:number}|undefined;
 
-function readTone(value:string|null):Tone {
-  return value&&Object.hasOwn(tones,value)?value as Tone:'off';
+function toneChoices(phase:Phase):Tone[]{
+  return phase==='tick'?['off','clock','high-tick']:['off','bell','chime'];
 }
 
-export function setTimerSound(phase:string,value:string) {
-  if(!Object.hasOwn(labels,phase))return;
-  const key=phase as Phase;
-  preferences[key]=readTone(value);
-  savePreference('timer-sound.'+key,preferences[key]);
+function updateControls(){
+  for(const select of document.querySelectorAll<HTMLSelectElement>('[data-timer-sound]')){
+    select.value=preferences[select.dataset.timerSound as Phase];
+    select.disabled=saving;
+  }
+}
+
+export function syncTimerSounds(saved:TimerSounds|null) {
+  if(saving)return;
+  if(saved){
+    preferences=saved;
+  }else if(!initializing){
+    const legacy=Object.fromEntries(choices.flatMap(phase=>{
+      const tone=readPreference('timer-sound.'+phase) as Tone|null;
+      return tone&&toneChoices(phase).includes(tone)?[[phase,tone]]:[];
+    }));
+    if(Object.keys(legacy).length){
+      initializing=true;
+      const current=session;
+      void api<TimerSounds>('/timer/sounds','PUT',{...legacy,initialize:true}).then(result=>{
+        if(current===session&&!saving)syncTimerSounds(result);
+      }).catch(()=>{}).finally(()=>{if(current===session)initializing=false;});
+    }
+  }
+  updateControls();
+  if(audio)void preloadSounds();
+}
+
+export async function setTimerSound(phase:string,value:string) {
+  if(saving||!Object.hasOwn(labels,phase))return;
+  saving=true;
+  const current=session;
+  for(const select of document.querySelectorAll<HTMLSelectElement>('[data-timer-sound]'))select.disabled=true;
+  try{
+    if(value!=='off')void unlockAudio();
+    const saved=await api<TimerSounds>('/timer/sounds','PUT',{[phase]:value});
+    if(current===session)preferences=saved;
+  }finally{
+    if(current===session){
+      saving=false;
+      updateControls();
+      if(audio)void preloadSounds();
+    }
+  }
 }
 
 export function renderTimerSounds() {
-  return `<section class="panel"><h2>タイマーの音</h2><div class="timer-sound-settings">
-    ${choices.map(phase=>`<div class="row"><label>${labels[phase]}<select data-timer-sound="${phase}">
-      ${Object.entries(tones).filter(([value])=>value==='off'||(phase==='tick'?value==='clock':value!=='clock')).map(([value,name])=>
-        `<option value="${value}" ${preferences[phase]===value?'selected':''}>${name}</option>`).join('')}
+  return `<section class="panel"><h2>タイマーの音</h2><p class="muted">この設定はWebとCLIで共通です。</p><div class="timer-sound-settings">
+    ${choices.map(phase=>`<div class="row"><label>${labels[phase]}<select data-timer-sound="${phase}" ${saving?'disabled':''}>
+      ${toneChoices(phase).map(value=>
+        `<option value="${value}" ${preferences[phase]===value?'selected':''}>${tones[value]}</option>`).join('')}
       </select></label><button type="button" data-act="preview-timer-sound" data-id="${phase}" aria-label="${labels[phase]}の音を試聴">試聴</button></div>`).join('')}
   </div></section>`;
 }
 
-export async function prepareTimerSound() {
-  if(!choices.some(phase=>preferences[phase]!=='off')||!window.AudioContext)return;
+async function unlockAudio() {
+  if(!window.AudioContext)return;
   try{
     audio??=new AudioContext();
     if(audio.state!=='running')await audio.resume();
   }catch{/* Playback depends on permission and device availability. */}
 }
 
-function play(tone:Tone,second=0) {
-  if(tone==='off'||audio?.state!=='running')return false;
+const sampleName=(tone:Tone,second:number)=>tone==='clock'||tone==='high-tick'?`${tone}-${second%2}`:tone;
+
+async function preloadSounds(){
+  if(!audio)return;
   const context=audio;
-  const start=context.currentTime;
-  if(tone==='clock'){
-    const oscillator=context.createOscillator(), envelope=context.createGain();
-    oscillator.type='triangle';
-    oscillator.frequency.setValueAtTime(second%2?345:240,start);
-    oscillator.frequency.exponentialRampToValueAtTime(96,start+0.045);
-    envelope.gain.setValueAtTime(0.07,start);
-    envelope.gain.exponentialRampToValueAtTime(0.001,start+0.065);
-    oscillator.connect(envelope).connect(context.destination);
-    oscillator.onended=()=>{oscillator.disconnect();envelope.disconnect();};
-    oscillator.start(start);
-    oscillator.stop(start+0.07);
-    return true;
+  const samples=new Set(choices.flatMap(phase=>{
+    const tone=preferences[phase];
+    return tone==='off'?[]:[sampleName(tone,0),sampleName(tone,1)];
+  }));
+  await Promise.all([...samples].map(name=>{
+    if(buffers.has(name))return;
+    if(!loading.has(name)){
+      const request=fetch('/sounds/'+name+'.wav').then(response=>{
+        if(!response.ok)throw Error('Timer sound unavailable');
+        return response.arrayBuffer();
+      }).then(data=>context.decodeAudioData(data)).then(buffer=>{buffers.set(name,buffer);})
+        .catch(()=>{}).finally(()=>{loading.delete(name);});
+      loading.set(name,request);
+    }
+    return loading.get(name);
+  }));
+}
+
+export async function prepareTimerSound(){
+  if(choices.some(phase=>preferences[phase]!=='off')){
+    await unlockAudio();
+    await preloadSounds();
   }
-  const notes=tone==='bell'?[880,660]:[523.25,659.25,783.99];
-  notes.forEach((frequency,index)=>{
-    const start=context.currentTime+index*0.14;
-    const oscillator=context.createOscillator(), envelope=context.createGain();
-    oscillator.frequency.value=frequency;
-    envelope.gain.setValueAtTime(0.001,start);
-    envelope.gain.exponentialRampToValueAtTime(0.12,start+0.016);
-    envelope.gain.exponentialRampToValueAtTime(0.001,start+0.24);
-    oscillator.connect(envelope).connect(context.destination);
-    oscillator.onended=()=>{oscillator.disconnect();envelope.disconnect();};
-    oscillator.start(start);
-    oscillator.stop(start+0.25);
-  });
+}
+
+function play(tone:Tone,second=0) {
+  const buffer=buffers.get(sampleName(tone,second));
+  if(!buffer||audio?.state!=='running')return false;
+  const source=audio.createBufferSource();
+  source.buffer=buffer;
+  source.connect(audio.destination);
+  source.onended=()=>source.disconnect();
+  source.start();
   return true;
+}
+
+function playSignal(tone:Tone) {
+  if(tone==='off'||play(tone)||!audio)return;
+  const current=session;
+  void preloadSounds().then(()=>{
+    if(current===session&&!document.hidden)play(tone);
+  });
 }
 
 export async function previewTimerSound(phase:string) {
@@ -91,6 +150,9 @@ export function resetTimerSounds(serverTime?:string) {
   activeSince=serverTime?Date.parse(serverTime)+1:Infinity;
   observed.clear();
   lastTick=undefined;
+  preferences=off;
+  saving=false;
+  initializing=false;
   session++;
 }
 
@@ -105,7 +167,7 @@ export function updateTimerSound(timer:ActiveTimer|null,remaining:number,serverT
     if(previous.remaining>remaining)play(preferences.tick,remaining);
   }else if(!timer.elapsed_seconds&&!timer.elapsed_milliseconds){
     const started=Date.parse(timer.segment_started_at);
-    if(started>=activeSince&&serverTime-started<=recentMs)play(preferences.start);
+    if(started>=activeSince&&serverTime-started<=recentMs)playSignal(preferences.start);
   }
 }
 
@@ -120,7 +182,7 @@ function playCompletions(history:Completion[],serverNow:string) {
     observed.set(timer.id,ended);
     if(sound==='off')sound=timerTone(timer);
   }
-  if(!document.hidden)play(sound);
+  if(!document.hidden)playSignal(sound);
 }
 
 export function playCompletedTimer(history:TimerSession[],serverNow:string) {

@@ -12,12 +12,14 @@ const files=new Set([
   '/assets/shortcuts.js','/assets/command-palette.js',
   '/assets/goal-view.js','/assets/theme.js',
   '/assets/notes/markdown.js','/assets/notes/view.js',
+  '/sounds/bell.wav','/sounds/chime.wav','/sounds/clock-0.wav','/sounds/clock-1.wav',
+  '/sounds/high-tick-0.wav','/sounds/high-tick-1.wav',
 ]);
 const types:Record<string,string>={
   '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
   '.js':'text/javascript; charset=utf-8','.webmanifest':'application/manifest+json',
   '.svg':'image/svg+xml','.woff2':'font/woff2','.woff':'font/woff','.ttf':'font/ttf',
-  '.png':'image/png','.gif':'image/gif','.txt':'text/plain; charset=utf-8',
+  '.png':'image/png','.gif':'image/gif','.txt':'text/plain; charset=utf-8','.wav':'audio/wav',
 };
 
 export async function staticPage({res,p,m}:RequestContext){
@@ -29,7 +31,10 @@ export async function staticPage({res,p,m}:RequestContext){
     : files.has(p)||/^\/assets\/vendor\/[a-zA-Z0-9_.-]+$/.test(p)?p.slice(1):undefined;
   if(!file)fail(404,'Not found');
   const data=await readFile(resolve('public',file)).catch(()=>fail(404,'Not found'));
+  const page=p==='/kiosk'?data.toString('utf8')
+    .replace('href="/icon.svg"',`href="data:image/svg+xml;base64,${(await readFile(resolve('public','icon.svg'))).toString('base64')}"`)
+    .replace(/<link rel="(?:apple-touch-icon|manifest)"[^>]+>/g,''):data;
   if(p==='/offline.html'||p==='/icons/workspace-192.png')res.setHeader('X-Workspace-Public-Asset','1');
   res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream','Cache-Control':'no-cache'});
-  return res.end(m==='HEAD'?undefined:data);
+  return res.end(m==='HEAD'?undefined:page);
 }

@@ -25,6 +25,7 @@ mod notification;
 mod profile;
 mod projects;
 mod timer;
+mod timer_audio;
 mod ui;
 mod update;
 
@@ -100,6 +101,7 @@ struct Api {
     origin_auth: Option<network::Credentials>,
     notices: ui::Notices,
     timer_watch: Mutex<Option<timer::Snapshot>>,
+    watch_signal: Mutex<Option<std::sync::mpsc::Sender<notification::WatchSignal>>>,
 }
 impl Api {
     fn new(url: &str) -> Result<Self> {
@@ -131,6 +133,7 @@ impl Api {
             origin_auth,
             notices: ui::Notices::default(),
             timer_watch: Mutex::new(None),
+            watch_signal: Mutex::new(None),
         })
     }
     fn set_session(&self, value: &str, attributes: &str) {
@@ -200,7 +203,13 @@ impl Api {
         self.call(Method::GET, path, None)
     }
     fn post(&self, path: &str, data: Value) -> Result<Value> {
-        self.call(Method::POST, path, Some(data))
+        let result = self.call(Method::POST, path, Some(data));
+        if result.is_ok() && matches!(path, "timer/start" | "timer/action") {
+            if let Some(signal) = self.watch_signal.lock().unwrap().as_ref() {
+                let _ = signal.send(notification::WatchSignal::Refresh);
+            }
+        }
+        result
     }
     fn put(&self, path: &str, data: Value) -> Result<Value> {
         self.call(Method::PUT, path, Some(data))

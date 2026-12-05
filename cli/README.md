@@ -45,4 +45,6 @@ OS の CA、Windows・macOS の手動プロキシ、`HTTP_PROXY` / `HTTPS_PROXY`
 
 CLI はタイマー・期限タスク・5分以内の予定を画面下部と Windows 通知に表示します。終了後もタイマー通知を受けるには Web Push に端末を登録します。[Web Push の設定](https://github.com/tomoya-asdf/personal-workspace#ホーム画面に追加して通知を受け取る)
 
+タイマー音は、接続先の Web 版「設定」→「タイマーの音」で選びます。開始、集中・休憩の終了、毎秒のチック音に対応し、「高音チック」も選べます。Linux での再生には `paplay`、`pw-play`、`aplay` のいずれかと、利用可能な音声出力が必要です。
+
 ライセンスは配布物の `LICENSE` と `licenses/` を参照してください。

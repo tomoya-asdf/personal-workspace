@@ -30,6 +30,9 @@ const taskFields={title:limited(200),description:str,priority,category:limited(1
 const repeat=choices('daily','weekly','monthly');
 const timerPhase=choices('focus','short-break','long-break','single-break');
 const timerPreferences={focus_minutes:range(1,180),short_break_minutes:range(1,60),long_break_minutes:range(1,60),auto_start_break:bool,auto_start_focus:bool};
+const timerSignal=choices('off','bell','chime');
+const timerSoundFields={start:timerSignal,focus:timerSignal,short:timerSignal,long:timerSignal,tick:choices('off','clock','high-tick')};
+const timerSounds={anyOf:[object(timerSoundFields),{type:'null'}]};
 const notificationPreferences=object({'focus-ended':bool,'break-ended':bool,'cycle-ended':bool},[]);
 const pushSubscription=object({endpoint:{type:'string',format:'uri'},keys:object({p256dh:str,auth:str})});
 const baseRecord={id,title:str,created_at:dateTime,updated_at:dateTime};
@@ -48,7 +51,7 @@ const schemas={
   SearchHit:object({kind:searchKind,id,title:str,excerpt:str,updated_at:dateTime}),
 };
 const activeTimer={anyOf:[ref('Timer'),{type:'null'}]};
-const watched={timer:activeTimer,server_now:dateTime,recorded_focus_seconds:int};
+const watched={timer:activeTimer,server_now:dateTime,recorded_focus_seconds:int,timer_sounds:timerSounds};
 const state=object({...watched,goals:array(ref('Goal')),projects:array(ref('Project')),task_series:array(ref('TaskSeries')),
   tasks:array(ref('Task')),events:array(ref('Event')),notes:array(ref('Note')),history:array(object()),
   timer_preferences:object(timerPreferences)});
@@ -108,7 +111,7 @@ add('get','/api/watch','Read CLI watch state',{output:object({...watched,tasks:a
 add('get','/api/export','Export workspace data as JSON',{output:object({format:{const:'personal-workspace/2'},
   exported_at:dateTime,goals:array(ref('Goal')),projects:array(ref('Project')),tasks:array(ref('Task')),events:array(ref('Event')),notes:array(ref('Note')),
   task_series:array(ref('TaskSeries')),attachments:array(attachment),note_revisions:array(object()),timer_sessions:array(object()),
-  timer_cycles:array(object()),timer_preferences:object(timerPreferences)})});
+  timer_cycles:array(object()),timer_preferences:object(timerPreferences),timer_sounds:timerSounds})});
 add('get','/api/search','Search goals, projects, tasks, events and notes',{
   params:[query('q',{type:'string',minLength:1,maxLength:120},true),query('kind',{...choices('all',...searchKinds),default:'all'})],
   output:object({results:{type:'array',items:ref('SearchHit'),maxItems:40},has_more:bool}),errors:[400],
@@ -176,6 +179,7 @@ add('post','/api/timer/action','Transition the current timer phase',{input:objec
   action:choices('start','pause','resume','stop','skip','reset')},['id','action']),output:activeTimer,errors:[409]});
 add('get','/api/timer/preferences','Read timer defaults',{output:object(timerPreferences)});
 add('put','/api/timer/preferences','Update timer defaults',{input:object(timerPreferences,[]),output:object(timerPreferences)});
+add('put','/api/timer/sounds','Update shared timer sounds',{input:object({...timerSoundFields,initialize:bool},[]),output:object(timerSoundFields)});
 add('get','/api/timer/completions','Read phases completed during the past 20 seconds',{output:object({history:array(object()),server_now:dateTime})});
 
 add('get','/api/notifications','Read notification settings',{output:object({public_key:{type:['string','null']},preferences:notificationPreferences,

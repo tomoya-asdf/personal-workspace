@@ -192,7 +192,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');
@@ -346,6 +346,17 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await req('/notifications/devices/'+otherPushDevice.id,'DELETE');
 
     const defaults={focus_minutes:25,short_break_minutes:5,long_break_minutes:15,auto_start_break:true,auto_start_focus:false};
+    assert.equal((await req('/state')).j.timer_sounds,null);
+    const sharedSounds={start:'bell',focus:'chime',short:'off',long:'off',tick:'high-tick'};
+    assert.deepEqual((await req('/timer/sounds','PUT',{...sharedSounds,initialize:true})).j,sharedSounds);
+    assert.deepEqual((await req('/timer/sounds','PUT',{start:'off',initialize:true})).j,sharedSounds);
+    await req('/timer/sounds','PUT',{tick:'bell'},admin,400);
+    await req('/timer/sounds','PUT',{start:'high-tick'},admin,400);
+    await req('/timer/sounds','PUT',{tick:'off'},kiosk,401);
+    assert.deepEqual((await req('/watch')).j.timer_sounds,sharedSounds);
+    const soundFile=await fetchFixture(base+'/sounds/high-tick-0.wav');
+    assert.equal(soundFile.headers.get('content-type'),'audio/wav');
+    assert.equal(Buffer.from(await soundFile.arrayBuffer()).subarray(0,4).toString(),'RIFF');
     assert.deepEqual((await req('/timer/preferences')).j,defaults);
     await req('/timer/preferences','GET',undefined,kiosk,401);
     await req('/timer/preferences','PUT',{auto_start_focus:'false'},admin,400);

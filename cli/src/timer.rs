@@ -29,7 +29,7 @@ impl Snapshot {
             .all(|key| self.timer[*key] == other.timer[*key])
     }
 
-    fn remaining_at(&self, now: Instant) -> u64 {
+    pub(crate) fn remaining_at(&self, now: Instant) -> u64 {
         let remaining = self.timer["remaining_seconds"].as_u64().unwrap_or_default();
         if val(&self.timer, "status") != "running" {
             return remaining;
@@ -51,6 +51,27 @@ impl Snapshot {
             .saturating_add(running)
             .saturating_add(since_observed.as_millis() as u64);
         duration.saturating_sub(spent).div_ceil(1000)
+    }
+
+    pub(crate) fn segment(&self) -> Option<(&str, &str)> {
+        if val(&self.timer, "status") != "running" {
+            return None;
+        }
+        Some((
+            self.timer["id"].as_str()?,
+            self.timer["segment_started_at"].as_str()?,
+        ))
+    }
+
+    pub(crate) fn just_started(&self) -> bool {
+        self.segment().is_some_and(|(_, start)| {
+            self.timer["elapsed_seconds"].as_u64().unwrap_or(0) == 0
+                && self.timer["elapsed_milliseconds"].as_u64().unwrap_or(0) == 0
+                && DateTime::parse_from_rfc3339(start).is_ok_and(|start| {
+                    let age = (self.server_time - start).num_milliseconds();
+                    (0..=20_000).contains(&age)
+                })
+        })
     }
 }
 

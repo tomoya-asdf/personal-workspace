@@ -1,4 +1,4 @@
-use super::{clean, enabled, jst, rows, unauthorized, val, Api};
+use super::{clean, enabled, jst, rows, timer_audio, unauthorized, val, Api};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, Months, Utc};
 use serde_json::Value;
@@ -6,21 +6,27 @@ use std::{
     collections::HashSet,
     sync::{mpsc, Arc},
     thread,
-    time::Duration as Wait,
+    time::{Duration as Wait, Instant},
 };
 
-fn notify(api: &Api, title: &str, body: &str) {
+fn notify(api: &Api, title: &str, body: &str, silent: bool) {
     api.notices
         .show(format!("{}  {}", clean(title), clean(body)));
-    let _ = desktop_notification(title, body);
+    let _ = show_desktop_notification(title, body, silent);
 }
-pub(crate) fn desktop_notification(_title: &str, _body: &str) -> Result<()> {
+pub(crate) fn desktop_notification(title: &str, body: &str) -> Result<()> {
+    show_desktop_notification(title, body, false)
+}
+
+fn show_desktop_notification(_title: &str, _body: &str, _silent: bool) -> Result<()> {
     #[cfg(windows)]
     {
         use tauri_winrt_notification::Toast;
-        Toast::new(Toast::POWERSHELL_APP_ID)
+        let toast = Toast::new(Toast::POWERSHELL_APP_ID)
             .title(&clean(_title))
-            .text1(&clean(_body))
+            .text1(&clean(_body));
+        let toast = if _silent { toast.sound(None) } else { toast };
+        toast
             .show()
             .map_err(|e| anyhow::anyhow!("Windows通知失敗: {e:?}"))?;
     }
@@ -81,17 +87,29 @@ fn next_occurrences(e: &Value, now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
     }
     out
 }
+pub(crate) enum WatchSignal {
+    Refresh,
+    Stop,
+}
+
 pub(crate) struct WatchWorker {
-    stop: Option<mpsc::Sender<()>>,
+    signal: mpsc::Sender<WatchSignal>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl WatchWorker {
     pub(crate) fn start(api: Arc<Api>) -> Self {
-        let (stop, receiver) = mpsc::channel();
-        let thread = thread::spawn(move || watch(&api, receiver));
+        let (signal, receiver) = mpsc::channel();
+        *api.watch_signal.lock().unwrap() = Some(signal.clone());
+        let thread = thread::spawn(move || {
+            let (audio, updates) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| timer_audio::run(updates, &api.notices));
+                watch(&api, receiver, audio);
+            });
+        });
         Self {
-            stop: Some(stop),
+            signal,
             thread: Some(thread),
         }
     }
@@ -99,25 +117,27 @@ impl WatchWorker {
 
 impl Drop for WatchWorker {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        let _ = self.signal.send(WatchSignal::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn watch(api: &Api, stop: mpsc::Receiver<()>) {
+fn watch(api: &Api, signal: mpsc::Receiver<WatchSignal>, audio: mpsc::Sender<timer_audio::Update>) {
     let since = Utc::now() - Duration::seconds(10);
     let mut seen = HashSet::<String>::new();
     let mut disconnected = false;
     loop {
-        if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-            break;
-        }
+        let mut delay = Wait::from_secs(5);
         match api.get("watch") {
             Ok(s) => {
-                if let Some(snapshot) = crate::timer::Snapshot::from_state(&s) {
-                    *api.timer_watch.lock().unwrap() = Some(snapshot);
+                let snapshot = crate::timer::Snapshot::from_state(&s);
+                if let Some(snapshot) = &snapshot {
+                    *api.timer_watch.lock().unwrap() = Some(snapshot.clone());
+                    if snapshot.segment().is_some() {
+                        delay = Wait::from_secs(snapshot.remaining_at(Instant::now()).clamp(1, 5));
+                    }
                 }
                 if disconnected {
                     api.notices.show("通知の接続が復旧しました".into());
@@ -127,6 +147,7 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
                 let today = now.with_timezone(&jst()).format("%Y-%m-%d").to_string();
+                let mut completion = None;
                 for h in rows(&s, "history") {
                     if val(h, "status") == "completed"
                         && DateTime::parse_from_rfc3339(val(h, "ended_at"))
@@ -144,6 +165,20 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
                             (_, true) => "ポモドーロ完了",
                             _ => "集中終了",
                         };
+                        let phase = match (val(h, "kind"), val(h, "break_type")) {
+                            ("break", "long") => "long",
+                            ("break", _) => "short",
+                            _ => "focus",
+                        };
+                        if completion.is_none()
+                            && matches!(val(&s["timer_sounds"], phase), "bell" | "chime")
+                            && DateTime::parse_from_rfc3339(val(h, "ended_at")).is_ok_and(|ended| {
+                                (0..=20_000)
+                                    .contains(&(now.timestamp_millis() - ended.timestamp_millis()))
+                            })
+                        {
+                            completion = Some(phase);
+                        }
                         notify(
                             api,
                             title,
@@ -152,8 +187,16 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
                             } else {
                                 val(h, "task_title")
                             },
+                            true,
                         );
                     }
+                }
+                if let Some(snapshot) = snapshot {
+                    let _ = audio.send(timer_audio::Update {
+                        snapshot,
+                        preferences: s["timer_sounds"].clone(),
+                        completion,
+                    });
                 }
                 for t in rows(&s, "tasks") {
                     let due = val(t, "due_date");
@@ -162,13 +205,13 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
                         && due <= today.as_str()
                         && seen.insert(format!("task:{}:{today}", val(t, "id")))
                     {
-                        notify(api, "タスク期限", val(t, "title"));
+                        notify(api, "タスク期限", val(t, "title"), false);
                     }
                 }
                 for e in rows(&s, "events") {
                     for at in next_occurrences(e, now) {
                         if seen.insert(format!("event:{}:{}", val(e, "id"), at.timestamp())) {
-                            notify(api, "5分以内の予定", val(e, "title"));
+                            notify(api, "5分以内の予定", val(e, "title"), false);
                         }
                     }
                 }
@@ -185,11 +228,9 @@ fn watch(api: &Api, stop: mpsc::Receiver<()>) {
             }
             Err(_) => {}
         }
-        if !matches!(
-            stop.recv_timeout(Wait::from_secs(5)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            break;
+        match signal.recv_timeout(delay) {
+            Ok(WatchSignal::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(WatchSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }

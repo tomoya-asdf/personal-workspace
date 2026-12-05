@@ -6,6 +6,7 @@ import { addTimersAndPush } from './migrations/004-timers-push.ts';
 import { addPomodoroSettings } from './migrations/005-pomodoro-settings.ts';
 import { addSessionSecurity } from './migrations/006-session-security.ts';
 import { addGoals } from './migrations/007-goals.ts';
+import { addTimerSounds } from './migrations/008-timer-sounds.ts';
 
 const migrations = [
   {version:1, name:'initial schema', up:applySchema},
@@ -15,6 +16,7 @@ const migrations = [
   {version:5, name:'pomodoro preferences and phase controls', up:addPomodoroSettings},
   {version:6, name:'persistent authentication limits and session activity', up:addSessionSecurity},
   {version:7, name:'goals and project links', up:addGoals},
+  {version:8, name:'shared timer sounds', up:addTimerSounds},
 ];
 
 export async function migrate(db:Db) {

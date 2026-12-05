@@ -4,22 +4,23 @@ import { createECDH, randomBytes } from 'node:crypto';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-test('keeps the mobile menu visible and remembers the desktop sidebar preference', async ({page}) => {
+test('places search and sidebar controls in the top bar and remembers desktop preference', async ({page}) => {
   await page.goto('/');
   await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
   await page.getByRole('button',{name:'ログイン',exact:true}).click();
   const sidebar=page.getByRole('navigation',{name:'メインメニュー'});
   await expect(sidebar).toBeVisible();
-  const searchButton=sidebar.getByRole('button',{name:'横断検索',exact:true});
-  const homeButton=sidebar.getByRole('button',{name:'ホーム',exact:true});
-  await expect(searchButton).toHaveText('');
+  const header=page.getByRole('banner');
+  const searchButton=header.getByRole('button',{name:'横断検索',exact:true});
+  await expect(searchButton).toHaveText('横断検索');
   await expect(searchButton.locator('svg')).toBeVisible();
-  expect((await searchButton.boundingBox()).y).toBeLessThan((await homeButton.boundingBox()).y);
+  expect((await searchButton.boundingBox()).x).toBeGreaterThan((await header.locator('#sidebar-toggle').boundingBox()).x);
   await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
   const search=page.getByRole('textbox',{name:'検索'});
   await search.fill('入力中の検索');
-  await page.getByRole('button',{name:'メニューを収納'}).click();
+  await page.getByRole('button',{name:'メニューを閉じる'}).click();
   await expect(sidebar).toBeHidden();
+  await expect(searchButton).toBeVisible();
   await expect(search).toHaveValue('入力中の検索');
   await expect(page.locator('.shell')).toHaveClass(/sidebar-collapsed/);
   await page.reload();
@@ -31,14 +32,17 @@ test('keeps the mobile menu visible and remembers the desktop sidebar preference
   const brand=page.getByRole('button',{name:'Personal Workspace',exact:true});
   await brand.click();
   await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
-  await page.getByRole('button',{name:'メニューを収納'}).click();
+  await page.getByRole('button',{name:'メニューを閉じる'}).click();
   await page.setViewportSize({width:390,height:844});
   await page.reload();
+  await expect(sidebar).toBeHidden();
+  await expect(searchButton).toBeVisible();
+  await page.getByRole('button',{name:'メニューを開く'}).click();
   await expect(sidebar).toBeVisible();
-  await expect(page.locator('#sidebar-toggle')).toBeHidden();
-  expect((await searchButton.boundingBox()).x).toBeLessThan((await homeButton.boundingBox()).x);
   await sidebar.getByRole('button',{name:'ノート',exact:true}).click();
   await expect(page.getByRole('heading',{name:'ノート',exact:true})).toBeVisible();
+  await expect(sidebar).toBeHidden();
+  await page.getByRole('button',{name:'メニューを開く'}).click();
   await brand.click();
   await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
   await page.setViewportSize({width:1280,height:720});
@@ -52,7 +56,8 @@ test('clears the password after a failed login and allows retrying', async ({pag
   const login=page.getByRole('button',{name:'ログイン',exact:true});
   await password.fill('incorrect-browser-fixture');
   await login.click();
-  await expect(page.locator('#toast')).toHaveClass(/error/);
+  await expect(page.getByRole('alert')).toHaveText('ログインできませんでした。パスワードが違います');
+  await expect(password).toHaveAttribute('aria-invalid','true');
   await expect(password).toHaveValue('');
   await expect(password).toBeFocused();
   await password.fill('workspace-browser-fixture');
@@ -60,21 +65,76 @@ test('clears the password after a failed login and allows retrying', async ({pag
   await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
 });
 
-test('keeps mobile tabs at the top and scrolls the desktop sidebar independently', async ({page}) => {
+test('shows the kiosk icon before and after device registration', async ({page}) => {
+  await page.goto('/');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'ホーム',exact:true})).toBeVisible();
+  const headers={'X-Workspace':'1'};
+  const response=await page.request.post('/api/devices',{headers,data:{name:'テスト表示端末'}});
+  const {id,code}=await response.json();
+  try{
+    await page.goto('/kiosk');
+    await expect.poll(()=>page.locator('.login-mark').evaluate(img=>img.naturalWidth)).toBeGreaterThan(0);
+    await page.getByLabel('登録コード').fill('000000000000');
+    await page.getByRole('button',{name:'端末登録',exact:true}).click();
+    await expect(page.getByRole('alert')).toContainText('コードが無効または期限切れです');
+    await page.getByLabel('登録コード').fill(code);
+    await page.getByRole('button',{name:'端末登録',exact:true}).click();
+    await expect.poll(()=>page.locator('.kiosk-brand img').evaluate(img=>img.naturalWidth)).toBeGreaterThan(0);
+    await expect(page.locator('.kiosk-brand')).toContainText('テスト表示端末');
+  }finally{
+    await page.request.delete('/api/devices/'+id,{headers});
+  }
+});
+
+test('imports the old timer sounds and plays the shared high tick sample', async ({page}) => {
+  await page.addInitScript(()=>{
+    localStorage.setItem('workspace.timer-sound.start','bell');
+    const start=AudioBufferSourceNode.prototype.start;
+    window.playedTimerSounds=0;
+    AudioBufferSourceNode.prototype.start=function(...args){
+      window.playedTimerSounds++;
+      return start.apply(this,args);
+    };
+  });
+  await page.goto('/?view=settings');
+  await page.getByLabel('パスワード').fill('workspace-browser-fixture');
+  await page.getByRole('button',{name:'ログイン',exact:true}).click();
+  const section=page.locator('.panel').filter({has:page.getByRole('heading',{name:'タイマーの音',exact:true})});
+  await expect(section.getByRole('combobox',{name:'開始',exact:true})).toHaveValue('bell');
+  const tick=section.getByRole('combobox',{name:'毎秒のチック音',exact:true});
+  const highTickSample=page.waitForResponse(response=>response.url().endsWith('/sounds/high-tick-0.wav'));
+  await tick.selectOption({label:'高音チック'});
+  await expect(tick).toBeEnabled();
+  expect((await highTickSample).ok()).toBeTruthy();
+  await section.getByRole('button',{name:'毎秒のチック音の音を試聴'}).click();
+  await expect.poll(()=>page.evaluate(()=>window.playedTimerSounds)).toBeGreaterThan(0);
+  expect((await (await page.request.get('/api/watch')).json()).timer_sounds).toMatchObject({start:'bell',tick:'high-tick'});
+  await page.reload();
+  await expect(tick).toHaveValue('high-tick');
+  await page.request.put('/api/timer/sounds',{headers:{'X-Workspace':'1'},data:{start:'off',tick:'off'}});
+});
+
+test('keeps the mobile top bar visible and scrolls the desktop sidebar independently', async ({page}) => {
   await page.setViewportSize({width:390,height:700});
   await page.goto('/?view=settings');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');
   await page.getByRole('button',{name:'ログイン',exact:true}).click();
   const sidebar=page.locator('#workspace-sidebar');
   const nav=page.getByRole('navigation',{name:'メインメニュー'});
-  await expect(sidebar).toBeVisible();
+  const header=page.getByRole('banner');
+  await expect(header).toBeVisible();
   await page.evaluate(()=>window.scrollTo(0,350));
   expect(await page.evaluate(()=>window.scrollY)).toBeGreaterThan(200);
-  expect((await sidebar.boundingBox()).y).toBeCloseTo(0,0);
-  expect(await nav.evaluate(el=>el.scrollWidth)).toBeGreaterThan(await nav.evaluate(el=>el.clientWidth));
+  expect((await header.boundingBox()).y).toBeCloseTo(0,0);
+  await header.getByRole('button',{name:'メニューを開く'}).click();
+  await expect(sidebar).toBeVisible();
   const goals=nav.getByRole('button',{name:'目標',exact:true});
   const projects=nav.getByRole('button',{name:'プロジェクト',exact:true});
-  expect((await goals.boundingBox()).x).toBeLessThan((await projects.boundingBox()).x);
+  expect((await goals.boundingBox()).y).toBeLessThan((await projects.boundingBox()).y);
+  await page.keyboard.press('Escape');
+  await expect(sidebar).toBeHidden();
 
   await page.setViewportSize({width:1280,height:350});
   await page.evaluate(()=>window.scrollTo(0,0));
@@ -193,6 +253,9 @@ test('keeps the note and timer popups dedicated to their own features', async ({
   await expect(timerWindow).toHaveURL(/\?window=focus$/);
   await expect(timerWindow.getByRole('navigation',{name:'メインメニュー'})).toHaveCount(0);
   await expect(timerWindow.getByRole('button',{name:'別ウィンドウで開く',exact:true})).toHaveCount(0);
+  await expect(timerWindow.getByRole('heading',{name:'作業履歴'})).toHaveCount(0);
+  await expect(timerWindow.getByLabel('カテゴリで絞り込み')).toHaveCount(0);
+  await expect(timerWindow.getByLabel('モード')).toHaveCount(0);
   await timerWindow.getByRole('button',{name:'ポモドーロ設定',exact:true}).click();
   const preferences=timerWindow.getByRole('dialog');
   await expect(preferences.getByRole('heading',{name:'ポモドーロ設定'})).toBeVisible();
@@ -344,16 +407,17 @@ test('orders filtered notes while keeping pinned notes at the top', async ({page
   await expect(sort).toHaveValue('title');
 });
 
+function trackTimerSounds(){
+  const start=AudioBufferSourceNode.prototype.start;
+  window.played=[];
+  AudioBufferSourceNode.prototype.start=function(...args){
+    window.played.push(Math.round(this.buffer.duration*1000));
+    return start.apply(this,args);
+  };
+}
+
 test('saves phase-specific sounds and plays a newly completed phase once', async ({page}) => {
-  await page.addInitScript(()=>{
-    window.played=[];
-    window.AudioContext=class {
-      state='running'; currentTime=0; destination={};
-      async resume(){}
-      createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){}};}
-      createOscillator(){return {frequency:{},connect(node){return node;},start(){window.played.push(this.frequency.value);},stop(){},disconnect(){}};}
-    };
-  });
+  await page.addInitScript(trackTimerSounds);
   await page.goto('/?view=settings');
   await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');
   await page.getByRole('button',{name:'ログイン',exact:true}).click();
@@ -363,41 +427,39 @@ test('saves phase-specific sounds and plays a newly completed phase once', async
   await page.reload();
   await expect(page.getByRole('combobox',{name:'長休憩の終了',exact:true})).toHaveValue('chime');
   await page.getByRole('button',{name:'集中終了の音を試聴'}).click();
-  await expect.poll(()=>page.evaluate(()=>window.played)).toEqual([880,660]);
+  await expect.poll(()=>page.evaluate(()=>window.played)).toEqual([390]);
   const ended_at=new Date().toISOString();
   await page.route('**/api/timer/completions',route=>route.fulfill({json:{
     history:[{id:'test-long-break',kind:'break',break_type:'long',ended_at}],server_now:new Date().toISOString(),
   }}));
   await page.locator('#timer-preferences [name=focus_minutes]').focus();
-  await expect.poll(()=>page.evaluate(()=>window.played)).toEqual([880,660,523.25,659.25,783.99]);
+  await expect.poll(()=>page.evaluate(()=>window.played)).toEqual([390,530]);
   await page.waitForResponse(response=>new URL(response.url()).pathname==='/api/timer/completions');
-  await expect.poll(()=>page.evaluate(()=>window.played.length)).toBe(5);
+  await expect.poll(()=>page.evaluate(()=>window.played.length)).toBe(2);
 });
 
 test('plays the configured start and clock tick sounds only while the timer runs', async ({page}) => {
-  await page.addInitScript(()=>{
-    localStorage.setItem('workspace.timer-sound.start','bell');
-    localStorage.setItem('workspace.timer-sound.tick','clock');
-    window.played=[];
-    window.AudioContext=class {
-      state='running'; currentTime=0; destination={};
-      async resume(){}
-      createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){}};}
-      createOscillator(){return {frequency:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(node){return node;},
-        start(){window.played.push(this.type==='triangle'?'tick':this.frequency.value);},stop(){},disconnect(){}};}
-    };
-  });
+  await page.addInitScript(trackTimerSounds);
   await page.goto('/?view=focus');
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');
   await page.getByRole('button',{name:'ログイン',exact:true}).click();
-  await page.getByRole('button',{name:'ポモドーロを開始'}).click();
-  await expect.poll(()=>page.evaluate(()=>window.played.slice(0,3))).toEqual([880,660,'tick']);
-  await page.getByRole('button',{name:'一時停止',exact:true}).click();
-  await expect(page.getByRole('button',{name:'再開',exact:true})).toBeVisible();
-  const tickCount=await page.evaluate(()=>window.played.length);
-  await page.waitForTimeout(1250);
-  expect(await page.evaluate(()=>window.played.length)).toBe(tickCount);
-  await page.getByRole('button',{name:'途中終了',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'集中タイマー',exact:true})).toBeVisible();
+  const headers={'X-Workspace':'1'};
+  expect((await page.request.put('/api/timer/sounds',{headers,data:{start:'bell',tick:'clock'}})).ok()).toBeTruthy();
+  await page.reload();
+  try{
+    await page.getByRole('button',{name:'ポモドーロを開始'}).click();
+    await expect.poll(()=>page.evaluate(()=>window.played.slice(0,2))).toEqual([390,70]);
+    await page.getByRole('button',{name:'一時停止',exact:true}).click();
+    await expect(page.getByRole('button',{name:'再開',exact:true})).toBeVisible();
+    const tickCount=await page.evaluate(()=>window.played.length);
+    await page.waitForTimeout(1250);
+    expect(await page.evaluate(()=>window.played.length)).toBe(tickCount);
+  }finally{
+    const {timer}=await (await page.request.get('/api/watch')).json();
+    if(timer)await page.request.post('/api/timer/action',{headers,data:{action:'stop',id:timer.id}});
+    await page.request.put('/api/timer/sounds',{headers,data:{start:'off',tick:'off'}});
+  }
 });
 
 test('searches over the current view, preserves it on close and opens a matching note', async ({page}) => {

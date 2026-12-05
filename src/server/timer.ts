@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Queries } from '../database/connection.ts';
-import type { ActiveTimer, TaskRecord, TimerPhase, TimerPreferences, TimerSession } from '../shared/models.js';
+import type { ActiveTimer, TaskRecord, TimerPhase, TimerPreferences, TimerSession, TimerSounds } from '../shared/models.js';
 import { body, fail, json, type RequestContext } from './http.ts';
 import { enqueueNotification } from './notifications.ts';
 import { projectId } from './projects.ts';
@@ -17,6 +17,11 @@ const iso = (time:number) => new Date(time).toISOString();
 export async function timerPreferences(db:Queries):Promise<TimerPreferences> {
   const [row]=await db.all<PreferenceRow>('SELECT focus_minutes,short_break_minutes,long_break_minutes,auto_start_break,auto_start_focus FROM timer_preferences WHERE slot=1');
   return {...row,auto_start_break:!!row.auto_start_break,auto_start_focus:!!row.auto_start_focus};
+}
+
+export async function timerSounds(db:Queries):Promise<TimerSounds|null> {
+  const [row]=await db.all<{sounds:string|null}>('SELECT sounds FROM timer_preferences WHERE slot=1');
+  return row.sounds===null?null:JSON.parse(row.sounds) as TimerSounds;
 }
 
 function bool(input:unknown,fallback:boolean) {
@@ -112,6 +117,27 @@ export async function timer({db,req,res,p,m}:RequestContext) {
     return json(res,{history,server_now:iso(time)});
   }
   if(p==='/api/timer/preferences'&&m==='GET')return json(res,await timerPreferences(db));
+  if(p==='/api/timer/sounds'&&m==='PUT'){
+    const input=await body(req);
+    for(const key of Object.keys(input)){
+      if(!['initialize','start','focus','short','long','tick'].includes(key))fail(400,'タイマー音の設定項目が無効です');
+    }
+    if(input.initialize!==undefined&&typeof input.initialize!=='boolean')fail(400,'タイマー音の初期化設定が無効です');
+    return json(res,await db.transaction(async tx=>{
+      const saved=await timerSounds(tx);
+      const signals=['off','bell','chime'] as const;
+      const next:TimerSounds={
+        start:choice(input.start,signals,saved?.start??'off'),
+        focus:choice(input.focus,signals,saved?.focus??'off'),
+        short:choice(input.short,signals,saved?.short??'off'),
+        long:choice(input.long,signals,saved?.long??'off'),
+        tick:choice(input.tick,['off','clock','high-tick'],saved?.tick??'off'),
+      };
+      if(saved&&input.initialize)return saved;
+      await tx.run('UPDATE timer_preferences SET sounds=? WHERE slot=1',[JSON.stringify(next)]);
+      return next;
+    }));
+  }
   if(p==='/api/timer/preferences'&&m==='PUT'){
     const input=await body(req);
     return json(res,await db.transaction(async tx=>{

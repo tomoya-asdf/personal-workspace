@@ -181,6 +181,15 @@ export interface TimerPreferences {
   auto_start_focus:boolean;
 }
 
+type TimerSignal = 'off'|'bell'|'chime';
+export type TimerSounds = {
+  start:TimerSignal;
+  focus:TimerSignal;
+  short:TimerSignal;
+  long:TimerSignal;
+  tick:'off'|'clock'|'high-tick';
+};
+
 export type ActiveTimer = TimerSession & {
   remaining_seconds:number;
   cycle_rounds:number|null;
@@ -219,6 +228,7 @@ export interface WorkspaceState {
   notes: Note[];
   timer: ActiveTimer | null;
   timer_preferences: TimerPreferences;
+  timer_sounds: TimerSounds|null;
   recorded_focus_seconds: number;
   history: TimerSession[];
   server_now: string;
