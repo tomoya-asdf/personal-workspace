@@ -806,7 +806,7 @@ test('moves a note to the trash, restores it, and permanently deletes it', async
 
 test('log in, create a note and render Markdown, math, a table, and Mermaid', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Personal Workspace', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'ログイン', exact: true })).toBeVisible();
   await expect(page.getByText('v' + version, { exact: true })).toBeVisible();
   await page.getByLabel('パスワード').fill('workspace-browser-fixture');
   await page.getByRole('button', { name: 'ログイン', exact: true }).click();
