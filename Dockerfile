@@ -1,4 +1,4 @@
-FROM node:24.22.3-bookworm-slim AS build
+FROM node:26.14.0-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -12,7 +12,7 @@ COPY LICENSE ./
 COPY licenses/toast-ui-editor-3.2.2.txt ./licenses/
 RUN npm run build && node scripts/npm-notices.mjs dist/licenses/npm && npm prune --omit=dev --no-audit --no-fund
 
-FROM node:24.22.3-trixie-slim
+FROM node:26.14.0-trixie-slim
 WORKDIR /app
 ENV NODE_ENV=production
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates postgresql-client-17 rclone \
