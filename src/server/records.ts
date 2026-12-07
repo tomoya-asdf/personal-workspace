@@ -27,7 +27,7 @@ async function fields(db:Queries,table:Table,b:Record<string,unknown>):Promise<R
   return {...common,start_at,end_at,all_day,repeat_rule,repeat_until,color:choice(b.color,['blue','green','purple','orange','red'],'blue'),description:text(b.description,20000),task_id:await taskId(db,b.task_id),...category,kiosk:flag(b.kiosk)};
 }
 
-export async function createRecord(db:Db,table:Table,input:Record<string,unknown>,newId=randomUUID(),signal?:AbortSignal){
+export async function createRecord(db:Db,table:Table,input:Record<string,unknown>,newId:string=randomUUID(),signal?:AbortSignal){
   await db.transaction(async transaction=>{
     signal?.throwIfAborted();
     if(signal&&(await transaction.all(`SELECT id FROM ${table} WHERE id=?`,[newId])).length)fail(409,'ID already exists');

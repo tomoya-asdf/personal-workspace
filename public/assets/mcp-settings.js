@@ -10,8 +10,7 @@ export function installMcpSettings(host) {
         if (!overview)
             return;
         const { settings, tools, tokens, log } = overview;
-        const checkboxes = (name, selected) => tools.map(tool =>
-            `<label title="${esc(tool.description)}"><input type="checkbox" name="${name}" value="${esc(tool.name)}" ${selected(tool) ? 'checked' : ''}> ${esc(tool.name)} · ${esc(tool.permission)}</label>`).join('');
+        const checkboxes = (name, selected) => tools.map(tool => `<label title="${esc(tool.description)}"><input type="checkbox" name="${name}" value="${esc(tool.name)}" ${selected(tool) ? 'checked' : ''}> ${esc(tool.name)} · ${esc(tool.permission)}</label>`).join('');
         host.innerHTML = `<h2>MCP Server</h2><p data-mcp-status role="status"></p>
       <label>エンドポイント<input readonly value="${esc(endpoint)}"></label>
       <button type="button" data-mcp="copy-url">URL をコピー</button>
