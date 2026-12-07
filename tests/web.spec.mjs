@@ -158,7 +158,10 @@ test('creates a goal with its own project and links both directions', async ({pa
   const goals=nav.getByRole('button',{name:'目標',exact:true});
   await expect(goals).toBeVisible();
   const projectTab=nav.getByRole('button',{name:'プロジェクト',exact:true});
-  expect((await goals.boundingBox()).y).toBeLessThan((await projectTab.boundingBox()).y);
+  await expect.poll(async()=>{
+    const [goalBox,projectBox]=await Promise.all([goals.boundingBox(),projectTab.boundingBox()]);
+    return goalBox&&projectBox?projectBox.y-goalBox.y:0;
+  }).toBeGreaterThan(0);
 
   const modifiers=await page.evaluate(()=>/Mac|iPhone|iPad|iPod/.test(navigator.platform)?'Control+Shift+':'Alt+Shift+');
   await page.keyboard.press(modifiers+'B');
