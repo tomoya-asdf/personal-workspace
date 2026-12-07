@@ -6,7 +6,7 @@ const files=new Set([
   '/style.css','/manifest.webmanifest','/icon.svg','/sw.js','/offline.html',
   '/icons/workspace-192.png','/icons/workspace-512.png','/icons/workspace-maskable.png','/icons/apple-touch-icon.png',
   '/assets/app.js','/assets/api.js','/assets/export.js','/assets/format.js',
-  '/assets/recurrence.js','/assets/enhancements.js',
+  '/assets/recurrence.js','/assets/enhancements.js','/assets/mcp-settings.js',
   '/assets/project-view.js','/assets/task-planning.js','/assets/pwa.js',
   '/assets/preferences.js','/assets/timer-sounds.js','/assets/search.js',
   '/assets/shortcuts.js','/assets/command-palette.js',
