@@ -5,6 +5,7 @@ import { devices, kiosk } from './devices.ts';
 import { effort } from './effort.ts';
 import { goals } from './goals.ts';
 import { fail, HttpError, json } from './http.ts';
+import { mcpAdmin, workspaceMcp } from './mcp.ts';
 import { notes } from './notes.ts';
 import { notificationRoutes, type PushConfig } from './notifications.ts';
 import { openapi } from './openapi.ts';
@@ -18,10 +19,11 @@ import { staticPage } from './static.ts';
 import { taskSeries } from './task-series.ts';
 import { timer } from './timer.ts';
 
-const routes=[stateRoutes,searchRoutes,notes,records,timer,devices,goals,projects,taskSeries,effort,notificationRoutes];
+const routes=[mcpAdmin,stateRoutes,searchRoutes,notes,records,timer,devices,goals,projects,taskSeries,effort,notificationRoutes];
 
 export function requestHandler(db:Db,password:string,push:PushConfig|null){
   const origin=configuredOrigin();
+  const mcp=workspaceMcp(origin);
   return async(req:IncomingMessage,res:ServerResponse)=>{
     try{
       const url=new URL(req.url||'/','http://localhost');
@@ -34,6 +36,7 @@ export function requestHandler(db:Db,password:string,push:PushConfig|null){
         return json(res,{ok:true,version});
       }
       if(p==='/openapi.json'&&m==='GET')return json(res,openapi);
+      if(p==='/mcp')return await mcp(context);
       if(!p.startsWith('/api/'))return await staticPage(context);
       protectMutation(context,origin);
       if(await auth(context,password)||await kiosk(context))return;

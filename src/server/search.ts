@@ -1,3 +1,4 @@
+import type { Queries } from '../database/connection.ts';
 import type { SearchKind, SearchHit } from '../shared/models.js';
 import { fail, json, type RequestContext } from './http.ts';
 
@@ -13,9 +14,13 @@ const pageSize=40;
 
 export async function searchRoutes({db,res,p,m,url}:RequestContext){
   if(p!=='/api/search'||m!=='GET')return;
-  const query=url.searchParams.get('q')?.trim()||'';
+  return json(res,await findWorkspace(db,url.searchParams.get('q')||'',url.searchParams.get('kind')||'all'));
+}
+
+export async function findWorkspace(db:Queries,term:string,kind:string,limit=pageSize,offset=0){
+  const query=term.trim();
   if(!query||query.length>120)fail(400,'検索語は1〜120文字で入力してください');
-  const kind=url.searchParams.get('kind')||'all';
+
   const kinds=kind==='all'?searchKinds:searchKinds.filter(entry=>entry===kind);
   if(!kinds.length)fail(400,'検索対象が無効です');
   const pattern='%'+query.replace(/[!%_]/g,'!$&')+'%';
@@ -26,6 +31,6 @@ export async function searchRoutes({db,res,p,m,url}:RequestContext){
     FROM (${source}) AS entries
     WHERE LOWER(title) ${match} OR LOWER(content) ${match} OR LOWER(metadata) ${match}
     ORDER BY CASE WHEN LOWER(title) ${match} THEN 0 ELSE 1 END,updated_at DESC,kind,id
-    LIMIT ?`,[pattern,pattern,pattern,pattern,pattern,pageSize+1]);
-  return json(res,{results:results.slice(0,pageSize),has_more:results.length>pageSize});
+    LIMIT ? OFFSET ?`,[pattern,pattern,pattern,pattern,pattern,limit+1,offset]);
+  return {results:results.slice(0,limit),has_more:results.length>limit};
 }

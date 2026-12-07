@@ -1,0 +1,11 @@
+services:
+  app:
+    networks:
+      default: {}
+      mcp_backend:
+        ipv4_address: 172.30.231.3
+        aliases: [personal-workspace-mcp]
+networks:
+  mcp_backend:
+    external: true
+    name: mcp-backend

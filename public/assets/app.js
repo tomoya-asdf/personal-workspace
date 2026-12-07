@@ -1,4 +1,5 @@
 import { occurrences } from './recurrence.js';
+import { installMcpSettings } from './mcp-settings.js';
 import { loadVendor, vendor } from './enhancements.js';
 import { api, ApiError, errorMessage, upload } from './api.js';
 import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
@@ -335,8 +336,12 @@ function renderApp() {
             keepNavItemVisible(sidebar, nav.querySelector('[aria-current]'));
     }
     updateClock();
-    if (view === 'settings')
+    if (view === 'settings') {
         renderNotifications();
+        const mcpSettings = app.querySelector('#mcp-settings');
+        if (mcpSettings)
+            installMcpSettings(mcpSettings);
+    }
     void vendor?.enhance(app);
 }
 function categoryOptions(records) {
@@ -476,7 +481,7 @@ function timerPreferencesForm() {
     <button class="primary">タイマー設定を保存</button></form>`;
 }
 function settings() {
-    return `${appearanceSettings()}<section class="panel"><h2>ポモドーロ設定</h2>${timerPreferencesForm()}</section>${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONには目標、プロジェクト、タスク、予定、ノート、タイマー履歴が含まれます。</p><div class="row">${button('JSONエクスポート', 'export', '', 'primary')}${button('カレンダー ICS', 'export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version ? ' v' + esc(version) : ''}</p></section>`;
+    return `${appearanceSettings()}<section class="panel"><h2>ポモドーロ設定</h2>${timerPreferencesForm()}</section>${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel" id="mcp-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONには目標、プロジェクト、タスク、予定、ノート、タイマー履歴が含まれます。</p><div class="row">${button('JSONエクスポート', 'export', '', 'primary')}${button('カレンダー ICS', 'export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version ? ' v' + esc(version) : ''}</p></section>`;
 }
 function kioskMonth(events) { const d = new Date(), first = new Date(d.getFullYear(), d.getMonth(), 1), last = new Date(d.getFullYear(), d.getMonth() + 1, 0); let cells = ['日', '月', '火', '水', '木', '金', '土'].map(x => `<span class="mini-week">${x}</span>`).join(''); for (let i = 0; i < first.getDay(); i++)
     cells += '<span></span>'; for (let i = 1; i <= last.getDate(); i++) {

@@ -1,4 +1,5 @@
 import { occurrences } from './recurrence.js';
+import { installMcpSettings } from './mcp-settings.js';
 import { loadVendor, vendor, type RichEditor } from './enhancements.js';
 import type { Attachment, Device, DisplayEvent, DisplayTask, EffortReport, KioskState, NoteRevision, Task, TimerPhase, TrashedNote, UploadedAttachment, WorkspaceState } from '../shared/models.js';
 import { api, ApiError, errorMessage, upload } from './api.js';
@@ -305,7 +306,11 @@ function renderApp(){
     if(view!==previousView)keepNavItemVisible(sidebar,nav.querySelector('[aria-current]'));
   }
   updateClock();
-  if(view==='settings')renderNotifications();
+  if(view==='settings'){
+    renderNotifications();
+    const mcpSettings=app.querySelector<HTMLElement>('#mcp-settings');
+    if(mcpSettings)installMcpSettings(mcpSettings);
+  }
   void vendor?.enhance(app);
 }
 function categoryOptions(records:{category:string}[]){
@@ -431,7 +436,7 @@ function timerPreferencesForm(){
     <button class="primary">タイマー設定を保存</button></form>`;
 }
 function settings(){
-  return `${appearanceSettings()}<section class="panel"><h2>ポモドーロ設定</h2>${timerPreferencesForm()}</section>${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONには目標、プロジェクト、タスク、予定、ノート、タイマー履歴が含まれます。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p></section>`;
+  return `${appearanceSettings()}<section class="panel"><h2>ポモドーロ設定</h2>${timerPreferencesForm()}</section>${renderTimerSounds()}${shortcuts.render()}<section class="panel" id="push-settings"></section><section class="panel" id="mcp-settings"></section><section class="panel"><h2>データの持ち出し</h2><p class="muted">JSONには目標、プロジェクト、タスク、予定、ノート、タイマー履歴が含まれます。</p><div class="row">${button('JSONエクスポート','export','','primary')}${button('カレンダー ICS','export-ics')}</div></section><section class="panel"><h2>バージョン情報</h2><p>Personal Workspace${version?' v'+esc(version):''}</p></section>`;
 }
 function kioskMonth(events:DisplayEvent[]){const d=new Date(),first=new Date(d.getFullYear(),d.getMonth(),1),last=new Date(d.getFullYear(),d.getMonth()+1,0);let cells=['日','月','火','水','木','金','土'].map(x=>`<span class="mini-week">${x}</span>`).join('');for(let i=0;i<first.getDay();i++)cells+='<span></span>';for(let i=1;i<=last.getDate();i++){const x=new Date(d.getFullYear(),d.getMonth(),i),has=dayEvents(day(x),events).length>0;cells+=`<span class="mini-day ${i===d.getDate()?'mini-today':''} ${has?'mini-has-event':''}">${i}</span>`;}return `<section class="panel kiosk-month"><div class="panel-head"><h2>${d.getMonth()+1}月のカレンダー</h2></div><div class="mini-calendar">${cells}</div><p class="small muted">下線：公開済みの予定あり</p></section>`;}
 function renderKiosk(){if(!kioskState)return;const events=categoryRows(kioskState.events,'kiosk'),tasks=categoryRows(kioskState.tasks,'kiosk'),es=dayEvents(today(),events);app.innerHTML=`<main class="kiosk-screen"><header class="kiosk-head"><div><div class="kiosk-brand"><img src="${esc(brandIcon)}" alt="" width="32" height="32"><p class="eyebrow">PERSONAL WORKSPACE / ${esc(kioskState.device.name||'KIOSK')}</p></div><h1 id="clock">${new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'})}</h1><p id="clock-date">${new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</p></div><div><span id="sync-status" class="pill">同期済み</span> ${button('全画面','fullscreen','','ghost')} ${button('解除画面','kiosk-logout','','ghost')}</div></header><div class="view-tools">${categoryFilter('kiosk',[...kioskState.events,...kioskState.tasks])}</div><div class="dashboard kiosk-grid">${kioskMonth(events)}<section class="panel"><div class="panel-head"><h2>今日の予定</h2><span class="pill">${es.length} 件</span></div>${es.map(e=>eventRow(e,false)).join('')||empty('表示対象の予定はありません')}</section><section class="panel"><div class="panel-head"><h2>タスク</h2><span class="pill">${tasks.length} 件</span></div>${tasks.slice(0,12).map(t=>taskRow(t,false)).join('')||empty('表示対象のタスクはありません')}</section><section class="panel kiosk-notes"><div class="panel-head"><h2>備忘録</h2></div><div class="kiosk-note-grid">${kioskState.notes.map(n=>`<article><h3>${esc(n.title)}</h3><div class="markdown">${markdown(n.content)}</div>${!vendor?'<p class="muted small">簡易プレビュー：リッチ編集・Mermaid・数式を使用するには npm run build が必要です。</p>':''}</article>`).join('')||empty('表示対象のノートはありません')}</div></section></div><footer>閲覧専用 ・ 15秒ごとに更新 ・ 最終同期 ${new Date(lastSync).toLocaleTimeString('ja-JP')}</footer></main>`;}

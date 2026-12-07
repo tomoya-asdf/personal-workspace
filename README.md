@@ -1,5 +1,7 @@
 # Personal Workspace
 
+AI クライアントからの接続は [MCP Server の設定・ツール一覧](docs/mcp.md) を参照してください。
+
 目標・プロジェクト・予定・タスク・ノート・集中時間を管理する個人向け Web・CLI アプリです。
 
 ## 起動
