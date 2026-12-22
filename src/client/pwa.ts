@@ -6,7 +6,7 @@ interface InstallPrompt extends Event {
   prompt():Promise<unknown>;
 }
 
-const labels = {'focus-ended':'集中終了','break-ended':'休憩終了','cycle-ended':'ポモドーロ完了'} as const;
+const labels = {'focus-ended':'集中終了','break-ended':'休憩終了','cycle-ended':'ポモドーロ完了','calendar-reminder':'カレンダー予定'} as const;
 let registration:Promise<ServiceWorkerRegistration|undefined>|undefined;
 let activeWorker:ServiceWorkerRegistration|undefined;
 let browserSubscription:PushSubscription|null|undefined;
@@ -26,7 +26,7 @@ export function initializePwa(onNotification:(path:string)=>void,flash:(message:
     void navigator.serviceWorker.ready.then(worker=>{activeWorker=worker;});
     navigator.serviceWorker.addEventListener('message',event=>{
       if(event.source!==navigator.serviceWorker.controller||event.data?.type!=='workspace-notification')return;
-      if(event.data.path==='/?view=focus'||event.data.path==='/?view=settings')onNotification(event.data.path);
+      if(['/?view=focus','/?view=settings','/?view=calendar'].includes(event.data.path))onNotification(event.data.path);
     });
   }
   window.addEventListener('beforeinstallprompt',event=>{

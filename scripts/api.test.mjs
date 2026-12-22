@@ -44,7 +44,11 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', folder TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, pinned INTEGER NOT NULL DEFAULT 0, kiosk INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     INSERT INTO notes(id,title,content,created_at,updated_at) VALUES ('abcdef01','旧版ノート','旧版本文','2026-11-01','2026-11-01');`;
   try{const legacy=await openDb();
-    try{for(const sql of firstSchema.split(';').filter(part=>part.trim()))await legacy.run(sql);}finally{await legacy.close();}
+    try{
+      for(const sql of firstSchema.split(';').filter(part=>part.trim()))await legacy.run(sql);
+      await legacy.run('CREATE TABLE attachments (id TEXT PRIMARY KEY, note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, filename TEXT NOT NULL, mime TEXT NOT NULL, size_bytes INTEGER NOT NULL, data_base64 TEXT NOT NULL, created_at TEXT NOT NULL)');
+      await legacy.run('INSERT INTO attachments VALUES (?,?,?,?,?,?,?)',['abcdef02','abcdef01','old.txt','application/octet-stream',3,Buffer.from('old').toString('base64'),'2026-11-01']);
+    }finally{await legacy.close();}
     await start();
     const health=await fetchFixture(base+'/health');assert.deepEqual(await health.json(),{ok:true,version});
     const spec=await (await fetchFixture(base+'/openapi.json')).json();
@@ -74,6 +78,9 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     const legacyNote=(await req('/state')).j.notes.find(n=>n.id==='abcdef01');
     assert.equal(legacyNote.content,'旧版本文');
     assert.equal(legacyNote.version,1);
+    assert.equal(await (await fetchFixture(base+'/api/attachments/abcdef02',{headers:{cookie:admin}})).text(),'old');
+    assert.equal((await fetchFixture(base+'/assets/notes/locks.js')).status,200);
+    assert.equal((await fetchFixture(base+'/assets/notes/scroll-sync.js')).status,200);
     await req('/notes/abcdef01','DELETE');
     assert.deepEqual((await req('/notes/trash')).j.map(note=>note.id),['abcdef01']);
     await req('/notes/abcdef01/trash','DELETE');
@@ -93,7 +100,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     const oversize=await new Promise((resolve,reject)=>{
       const upload=httpRequest(base+'/api/notes/'+nid+'/attachments?filename=large',{
         method:'POST',
-        headers:{cookie:admin,'X-Workspace':'1','Content-Length':10*1024*1024+1},
+        headers:{cookie:admin,'X-Workspace':'1','Content-Length':5_000_000_001},
       },response=>{
         response.once('error',reject);
         response.once('end',()=>resolve(response.statusCode));
@@ -104,6 +111,40 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
       upload.end();
     });
     assert.equal(oversize,413);
+    const protectedId=(await req('/notes','POST',{title:'ロック試験',content:'protected body'},admin,201)).j.id;
+    const large=Buffer.alloc(11*1024*1024,65);
+    const largeResponse=await fetchFixture(base+'/api/notes/'+protectedId+'/attachments?filename=large.bin&path=folder%2Fsub%2Flarge.bin',{
+      method:'POST',headers:{cookie:admin,'X-Workspace':'1'},body:large,
+    });
+    assert.equal(largeResponse.status,201);
+    const largeFile=await largeResponse.json();
+    assert.equal(largeFile.size_bytes,large.length);
+    assert.equal(largeFile.relative_path,'folder/sub/large.bin');
+    const downloaded=await fetchFixture(base+largeFile.url,{headers:{cookie:admin}});
+    assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()),large);
+    const storage=await openDb();
+    try{
+      const chunks=await storage.all('SELECT data FROM attachment_chunks WHERE attachment_id=? ORDER BY chunk_index',[largeFile.id]);
+      assert.equal(chunks.length,11);
+      assert.ok(chunks.every(chunk=>chunk.data.length<2048));
+      assert.ok(chunks.every(chunk=>!Buffer.from(chunk.data).equals(large.subarray(0,chunk.data.length))));
+    }finally{await storage.close();}
+    await req('/attachments/'+largeFile.id+'/lock','POST',{password:'file-secret'});
+    assert.equal((await fetchFixture(base+largeFile.url,{headers:{cookie:admin}})).status,423);
+    await req('/attachments/'+largeFile.id+'/unlock','POST',{password:'wrong-pass'},admin,401);
+    await req('/attachments/'+largeFile.id+'/unlock','POST',{password:'file-secret'});
+    assert.equal((await fetchFixture(base+largeFile.url,{headers:{cookie:admin}})).status,200);
+    await req('/notes/'+protectedId+'/lock','POST',{password:'note-secret'});
+    const hidden=(await req('/state')).j.notes.find(n=>n.id===protectedId);
+    assert.equal(hidden.content,'');assert.equal(hidden.locked,true);assert.equal(hidden.password_hash,undefined);
+    await req('/notes/'+protectedId+'/revisions','GET',undefined,admin,423);
+    await req('/notes/'+protectedId+'/attachments','GET',undefined,admin,423);
+    assert.equal((await fetchFixture(base+largeFile.url,{headers:{cookie:admin}})).status,423);
+    assert.ok(!(await req('/export')).j.notes.some(n=>n.id===protectedId));
+    await req('/notes/'+protectedId+'/unlock','POST',{password:'note-secret'});
+    assert.equal((await req('/state')).j.notes.find(n=>n.id===protectedId).content,'protected body');
+    await req('/notes/'+protectedId,'DELETE');
+    await req('/notes/'+protectedId+'/trash','DELETE');
     const {category:omitCategory,...legacyEvent}=event;assert.equal(omitCategory,'公開カテゴリ');
     await req('/events/'+eid,'PUT',{...legacyEvent,repeat_rule:'weekly',repeat_until:'2026-12-31'});
     await req('/events/'+eid,'PUT',{...event,category:'x'.repeat(101)},admin,400);await req('/events/'+eid,'PUT',{...event,repeat_rule:'daily',repeat_until:'2026-11-28'},admin,400);
@@ -186,13 +227,15 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
       const snapshot=new DatabaseSync(currentPath,{readOnly:true});
       try{
         assert.equal(snapshot.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
-        assert.equal(snapshot.prepare('SELECT data_base64 FROM attachments WHERE id=?').get(attachment.id).data_base64,raw.toString('base64'));
+        const stored=snapshot.prepare('SELECT data FROM attachment_chunks WHERE attachment_id=?').get(attachment.id).data;
+        assert.equal(stored.length,raw.length+29);
+        assert.ok(!Buffer.from(stored).includes(raw));
       }finally{snapshot.close();}
     }
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8,9]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8,9,10]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');

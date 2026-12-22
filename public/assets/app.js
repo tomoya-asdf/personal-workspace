@@ -5,6 +5,8 @@ import { api, ApiError, errorMessage, upload } from './api.js';
 import { button, dateLabel, day, empty, esc, fromDay, localInput, localTime, today } from './format.js';
 import { download, exportIcs } from './export.js';
 import { markdown } from './notes/markdown.js';
+import { unlock, setRecordLock } from './notes/locks.js';
+import { syncEditorScroll } from './notes/scroll-sync.js';
 import { folderPath, inFolder, noteSortLabels, notesReaderUrl, renderNotes, renderTrash } from './notes/view.js';
 import { goalForm, renderGoals } from './goal-view.js';
 import { projectForm, projectPicker, renderProjects } from './project-view.js';
@@ -41,7 +43,7 @@ const windowView = requestedWindow === 'notes' || requestedWindow === 'focus' ? 
 const linkedNote = kioskMode || windowView === 'focus' ? '' : locationParams.get('note') || '';
 function linkedView(path) {
     const view = new URL(path, location.origin).searchParams.get('view');
-    return view === 'goals' || view === 'notes' || view === 'focus' || view === 'settings' ? view : 'home';
+    return view === 'goals' || view === 'notes' || view === 'focus' || view === 'settings' || view === 'calendar' ? view : 'home';
 }
 const categoryFilters = { home: null, calendar: null, tasks: null, focus: null, kiosk: null };
 const expandedFolders = new Set();
@@ -561,16 +563,17 @@ function editor(table, id = '', date = '', task = '', defaultProject = '') {
         a.setSeconds(0, 0);
         const b = new Date(a.getTime() + (linked?.estimate_minutes || 60) * 60000);
         const all = !!item?.all_day;
-        html += `${check('終日予定', 'all_day', all)}<div class="form-grid">${field('開始', 'start_at', item?.start_at ? (all ? item?.start_at : localInput(new Date(item.start_at))) : localInput(a), all ? 'date' : 'datetime-local', 'required')}${field('終了（終日ではこの日を含まない）', 'end_at', item?.end_at ? (all ? item?.end_at : localInput(new Date(item.end_at))) : localInput(b), all ? 'date' : 'datetime-local', 'required')}${select('色', 'color', [['blue', '青'], ['green', '緑'], ['purple', '紫'], ['orange', '橙'], ['red', '赤']], item?.color || 'blue')}${taskSelect(item?.task_id || task)}${categoryField(item?.category ?? linked?.category ?? categoryFilters[view]?.value ?? '')}${select('繰り返し（日本時間）', 'repeat_rule', [['none', 'なし'], ['daily', '毎日'], ['weekly', '毎週'], ['monthly', '毎月（同じ日）'], ['yearly', '毎年']], item?.repeat_rule || 'none')}${field('繰り返し終了日（任意・含む）', 'repeat_until', item?.repeat_until, 'date')}</div>${item?.repeat_rule && item?.repeat_rule !== 'none' ? '<p class="muted">編集・削除は予定シリーズ全体に適用します。</p>' : ''}${area('説明', 'description', item?.description)}`;
+        html += `${check('終日予定', 'all_day', all)}<div class="form-grid">${field('開始', 'start_at', item?.start_at ? (all ? item?.start_at : localInput(new Date(item.start_at))) : localInput(a), all ? 'date' : 'datetime-local', 'required')}${field('終了（終日ではこの日を含まない）', 'end_at', item?.end_at ? (all ? item?.end_at : localInput(new Date(item.end_at))) : localInput(b), all ? 'date' : 'datetime-local', 'required')}${select('色', 'color', [['blue', '青'], ['green', '緑'], ['purple', '紫'], ['orange', '橙'], ['red', '赤']], item?.color || 'blue')}${taskSelect(item?.task_id || task)}${categoryField(item?.category ?? linked?.category ?? categoryFilters[view]?.value ?? '')}${select('繰り返し（日本時間）', 'repeat_rule', [['none', 'なし'], ['daily', '毎日'], ['weekly', '毎週'], ['monthly', '毎月（同じ日）'], ['yearly', '毎年']], item?.repeat_rule || 'none')}${field('繰り返し終了日（任意・含む）', 'repeat_until', item?.repeat_until, 'date')}${field('予定通知（開始の何分前・空欄でなし）', 'reminder_minutes', item?.reminder_minutes ?? '', 'number', 'min="0" max="10080" step="1"')}</div>${item?.repeat_rule && item?.repeat_rule !== 'none' ? '<p class="muted">編集・削除は予定シリーズ全体に適用します。</p>' : ''}${area('説明', 'description', item?.description)}`;
     }
     if (table === 'notes') {
         const item = state.notes.find(r => r.id === id);
-        html += `<div class="form-grid">${field('フォルダ（例：仕事/会議）', 'folder', item?.folder ?? noteFolder ?? '', 'text', 'maxlength="100"')}${field('タグ（カンマ区切り）', 'tags', item?.tags, 'text', 'maxlength="300"')}${taskSelect(item?.task_id)}${check('ピン留め', 'pinned', item?.pinned)}</div><div class="row editor-tools">${button('Markdown', 'source-mode')}${button('リッチテキスト', 'rich-mode')}${button('太字', 'md-format', 'bold')}${button('見出し', 'md-format', 'heading')}${button('表', 'md-format', 'table')}${button('Mermaid', 'md-format', 'mermaid')}${button('数式', 'md-format', 'math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文', 'content', item?.content, 12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item?.content || '')}</div></div></div><input type="hidden" name="version" value="${item?.version || 1}">${id ? `<section class="attachment-section"><h3>添付ファイル</h3><input type="file" id="attachment-input" multiple><small>1ファイル最大10 MiB。選択すると即時保存し、本文にリンクを挿入します（本文は保存ボタンで確定）。Kioskではファイルは公開しません。</small><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る', 'note-history', id)}` : '<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;
+        html += `<div class="form-grid">${field('フォルダ（例：仕事/会議）', 'folder', item?.folder ?? noteFolder ?? '', 'text', 'maxlength="100"')}${field('タグ（カンマ区切り）', 'tags', item?.tags, 'text', 'maxlength="300"')}${taskSelect(item?.task_id)}${check('ピン留め', 'pinned', item?.pinned)}</div><div class="row editor-tools">${button('Markdown', 'source-mode')}${button('リッチテキスト', 'rich-mode')}${button('太字', 'md-format', 'bold')}${button('見出し', 'md-format', 'heading')}${button('表', 'md-format', 'table')}${button('Mermaid', 'md-format', 'mermaid')}${button('数式', 'md-format', 'math')}</div><div id="rich-editor" hidden></div><div class="markdown-editor" id="source-editor">${area('Markdown本文', 'content', item?.content, 12)}<div><label>プレビュー</label><div class="markdown preview" id="md-preview">${markdown(item?.content || '')}</div></div></div><input type="hidden" name="version" value="${item?.version || 1}">${id ? `<section class="attachment-section"><h3>添付ファイル</h3><label>ファイルを追加<input type="file" id="attachment-input" multiple></label><label>フォルダを追加<input type="file" id="folder-input" webkitdirectory multiple></label><small>1回最大5 GB（5,000,000,000バイト）。フォルダ内のファイルは相対パス付きで保存します。本文も保存してください。</small><p id="upload-status" role="status"></p><div id="attachments-list">読み込み中…</div></section>${button('編集履歴を見る', 'note-history', id)}` : '<p class="muted">添付ファイルはノートを初回保存した後に追加できます。</p>'}`;
     }
     html += projectPicker(state.projects, record ? record.project_id : defaultProject || linked?.project_id) + check('Kioskに表示する（端末に公開）', 'kiosk', record?.kiosk);
     dialog.innerHTML = `<form id="edit-form" data-table="${table}" data-id="${esc(id)}"><div class="dialog-head"><h2>${id ? '編集' : '新規作成'} / ${table === 'tasks' ? 'タスク' : table === 'events' ? '予定' : 'ノート'}</h2><button type="button" class="ghost" data-act="close-dialog" aria-label="閉じる">✕</button></div><div class="dialog-body">${html}</div><div class="dialog-actions">${id ? `<button type="button" class="danger" data-act="delete-item" data-id="${esc(id)}">${table === 'notes' ? 'ゴミ箱に移動' : '削除'}</button>` : ''}<span class="grow"></span><button type="button" class="secondary" data-act="close-dialog">キャンセル</button><button type="submit" class="primary">保存</button></div></form>`;
     dialog.showModal();
     if (table === 'notes') {
+        syncEditorScroll(dialog.querySelector('[name=content]'), dialog.querySelector('#md-preview'));
         void vendor?.enhance(dialog);
         if (id)
             void loadAttachments(id);
@@ -784,7 +787,27 @@ document.addEventListener('click', async (ev) => {
         return;
     const a = el.dataset.act, id = el.dataset.id || '';
     try {
-        if (a === 'board-mode') {
+        if (['unlock-note', 'set-note-lock', 'remove-note-lock', 'relock-note'].includes(a)) {
+            const success = a === 'unlock-note' ? await unlock('notes', id) : await setRecordLock('notes', id, a === 'set-note-lock' ? 'set' : a === 'remove-note-lock' ? 'remove' : 'relock');
+            if (success) {
+                if (trashedNotes)
+                    await loadTrash();
+                await refresh();
+            }
+        }
+        else if (['unlock-attachment', 'set-attachment-lock', 'remove-attachment-lock', 'relock-attachment'].includes(a)) {
+            const [nid, aid] = id.split(':');
+            const success = a === 'unlock-attachment' ? await unlock('attachments', aid) : await setRecordLock('attachments', aid, a === 'set-attachment-lock' ? 'set' : a === 'remove-attachment-lock' ? 'remove' : 'relock');
+            if (success) {
+                await loadAttachments(nid);
+                const preview = dialog.querySelector('#md-preview');
+                if (preview) {
+                    preview.innerHTML = markdown(dialog.querySelector('[name=content]').value);
+                    void vendor?.enhance(preview);
+                }
+            }
+        }
+        else if (a === 'board-mode') {
             boardMode = !boardMode;
             filter = 'all';
             renderApp();
@@ -818,7 +841,10 @@ document.addEventListener('click', async (ev) => {
             el.focus();
         }
         else if (a === 'open-note-history') {
-            await showHistory(id);
+            if (await unlock('notes', id)) {
+                await refresh();
+                await showHistory(id);
+            }
         }
         else if (a === 'note-history') {
             if (!confirm('未保存の本文変更は破棄して履歴を開きますか？'))
@@ -840,7 +866,7 @@ document.addEventListener('click', async (ev) => {
         }
         else if (a === 'delete-attachment') {
             const [nid, aid] = id.split(':');
-            if (confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')) {
+            if (await unlock('attachments', aid) && confirm('添付を削除しますか？ 履歴内のリンクも無効になります。')) {
                 await api(`/notes/${nid}/attachments/${aid}`, 'DELETE');
                 await loadAttachments(nid);
             }
@@ -994,8 +1020,12 @@ document.addEventListener('click', async (ev) => {
             editor('tasks', id);
         else if (a === 'edit-event')
             editor('events', id);
-        else if (a === 'edit-note')
-            editor('notes', id);
+        else if (a === 'edit-note') {
+            if (await unlock('notes', id)) {
+                await refresh();
+                editor('notes', id);
+            }
+        }
         else if (a === 'open-trash') {
             await loadTrash();
         }
@@ -1005,6 +1035,8 @@ document.addEventListener('click', async (ev) => {
             app.querySelector('[data-act="open-trash"]')?.focus();
         }
         else if (a === 'restore-trash') {
+            if (!await unlock('notes', id))
+                return;
             await api('/notes/' + id + '/restore', 'POST');
             if (trashedNotes)
                 await loadTrash();
@@ -1012,6 +1044,8 @@ document.addEventListener('click', async (ev) => {
             flash('ノートを復元しました');
         }
         else if (a === 'purge-note') {
+            if (!await unlock('notes', id))
+                return;
             if (!confirm('ノートと添付、編集履歴を完全に削除しますか？ この操作は取り消せません。'))
                 return;
             await api('/notes/' + id + '/trash', 'DELETE');
@@ -1117,6 +1151,7 @@ document.addEventListener('submit', async (ev) => {
             if (table === 'notes')
                 payload.pinned = data.pinned === 'on';
             if (table === 'events') {
+                payload.reminder_minutes = data.reminder_minutes === '' ? null : Number(data.reminder_minutes);
                 payload.all_day = data.all_day === 'on';
                 if (!payload.all_day) {
                     payload.start_at = new Date(String(payload.start_at)).toISOString();
@@ -1245,7 +1280,7 @@ document.addEventListener('change', ev => { const el = ev.target; if (el.name ==
     if (!wrap.hidden)
         custom.focus();
     return;
-} if (el.id === 'attachment-input') {
+} if (el.id === 'attachment-input' || el.id === 'folder-input') {
     void uploadFiles(el);
     return;
 } if (el.dataset.boardTask) {
@@ -1319,40 +1354,100 @@ function syncRich() { if (!rich)
     host.hidden = true; const pane = dialog.querySelector('#source-editor'); if (pane)
     pane.hidden = false; }
 dialog.addEventListener('close', () => { rich?.destroy(); rich = undefined; });
-async function loadAttachments(id) { try {
-    const data = await api(`/notes/${id}/attachments`);
-    const target = dialog.querySelector('#attachments-list');
-    if (!target || dialog.querySelector('form')?.dataset.id !== id)
-        return;
-    target.innerHTML = data.map(a => `<div class="attachment-row"><a href="/api/attachments/${esc(a.id)}?download=1">${esc(a.filename)}</a><small>${Math.ceil(a.size_bytes / 1024)} KB</small>${button('削除', 'delete-attachment', id + ':' + a.id, 'danger')}</div>`).join('') || '<small>添付なし</small>';
+function fileSize(bytes) {
+    return bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + ' MB' : bytes >= 1e3 ? (bytes / 1e3).toFixed(1) + ' KB' : bytes + ' B';
 }
-catch (e) {
-    flash(errorMessage(e), true);
-} }
-async function uploadFiles(input) { const id = dialog.querySelector('form')?.dataset.id; if (!id)
-    return; input.disabled = true; try {
-    for (const file of Array.from(input.files || [])) {
-        if (file.size > 10 * 1024 * 1024)
-            throw Error('添付は10 MiBまでです');
-        const a = await upload(`/notes/${id}/attachments?filename=${encodeURIComponent(file.name)}`, file);
-        if (dialog.querySelector('form')?.dataset.id !== id || !dialog.open)
-            break;
-        syncRich();
-        const source = dialog.querySelector('[name=content]');
-        const label = String(a.filename).replace(/[\[\]\\]/g, '_');
-        source.value += '\n' + (a.mime.startsWith('image/') ? '!' : '') + `[${label}](${a.url}${a.mime.startsWith('image/') ? '' : '?download=1'})` + '\n';
-        source.dispatchEvent(new Event('input', { bubbles: true }));
+async function loadAttachments(id) {
+    try {
+        const data = await api(`/notes/${id}/attachments`);
+        const target = dialog.querySelector('#attachments-list');
+        if (!target || dialog.querySelector('form')?.dataset.id !== id)
+            return;
+        target.innerHTML = data.map(a => {
+            const key = id + ':' + a.id;
+            const lock = a.locked ? button('ロック解除', 'unlock-attachment', key) : a.password_protected ? button('再ロック', 'relock-attachment', key) + button('パスワード変更', 'set-attachment-lock', key) + button('ロック解除設定', 'remove-attachment-lock', key) : button('パスワード設定', 'set-attachment-lock', key);
+            return `<div class="attachment-row"><a href="/api/attachments/${esc(a.id)}?download=1">${a.locked ? '🔒 ' : ''}${esc(a.relative_path || a.filename)}</a><small>${fileSize(a.size_bytes)}</small><div class="row attachment-actions">${lock}${button('削除', 'delete-attachment', key, 'danger')}</div></div>`;
+        }).join('') || '<small>添付なし</small>';
     }
-    flash('添付を保存しました。本文も保存してください。');
+    catch (e) {
+        flash(errorMessage(e), true);
+    }
 }
-catch (e) {
-    flash(errorMessage(e), true);
+async function uploadFiles(input) {
+    const form = dialog.querySelector('form');
+    const id = form?.dataset.id;
+    if (!id || !form)
+        return;
+    const files = Array.from(input.files || []);
+    const total = files.reduce((size, file) => size + file.size, 0);
+    const status = form.querySelector('#upload-status');
+    if (total > 5_000_000_000) {
+        flash('1回の添付は5 GBまでです', true);
+        input.value = '';
+        return;
+    }
+    const controls = Array.from(form.querySelectorAll('#attachment-input,#folder-input,button[type=submit]'));
+    controls.forEach(control => control.disabled = true);
+    let completed = 0, count = 0;
+    try {
+        for (const file of files) {
+            if (!form.isConnected || !dialog.open)
+                break;
+            const params = new URLSearchParams({ filename: file.name, path: file.webkitRelativePath || '' });
+            status.textContent = `${count + 1}/${files.length}：${file.webkitRelativePath || file.name}`;
+            const a = await upload(`/notes/${id}/attachments?${params}`, file, loaded => {
+                status.textContent = `${count + 1}/${files.length}：${fileSize(completed + loaded)} / ${fileSize(total)}`;
+            });
+            completed += file.size;
+            count++;
+            if (!form.isConnected || !dialog.open)
+                break;
+            syncRich();
+            const source = form.querySelector('[name=content]');
+            const label = (a.relative_path || a.filename).replace(/[\[\]\\]/g, '_');
+            const image = a.mime.startsWith('image/');
+            const link = '\n' + (image ? '!' : '') + `[${label}](${a.url}${image ? '' : '?download=1'})` + '\n';
+            if (source.value.length + link.length <= 250000) {
+                source.value += link;
+                source.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        }
+        status.textContent = `${count}件を保存しました。本文も保存してください。`;
+        flash(status.textContent);
+    }
+    catch (e) {
+        status.textContent = `${count}件を保存しました。${errorMessage(e)}`;
+        flash(status.textContent, true);
+    }
+    finally {
+        controls.forEach(control => control.disabled = false);
+        input.value = '';
+        await loadAttachments(id);
+    }
 }
-finally {
-    input.disabled = false;
-    input.value = '';
-    await loadAttachments(id);
-} }
+document.addEventListener('click', async (event) => {
+    const target = event.target.closest('a[href^="/api/attachments/"],img[src^="/api/attachments/"]');
+    if (!target || kioskMode)
+        return;
+    const path = target instanceof HTMLAnchorElement ? target.href : target.src;
+    const id = new URL(path, location.origin).pathname.match(/^\/api\/attachments\/([a-f0-9-]+)$/)?.[1];
+    if (!id)
+        return;
+    event.preventDefault();
+    try {
+        if (!await unlock('attachments', id))
+            return;
+        if (target instanceof HTMLAnchorElement)
+            location.assign(path);
+        else {
+            target.src = '';
+            target.src = path;
+        }
+    }
+    catch (error) {
+        flash(errorMessage(error), true);
+    }
+});
 async function showHistory(id) { const n = state.notes.find(n => n.id === id); if (!n)
     return; const revisions = await api(`/notes/${id}/revisions`); if (dialog.open)
     dialog.close(); rich?.destroy(); rich = undefined; dialog.innerHTML = `<div class="dialog-head"><h2>編集履歴 / ${esc(n.title)}</h2>${button('戻る', 'history-back', id)}</div><div class="dialog-body"><p>現在 v${n.version}。復元は本文・タイトル・フォルダ・タグ・ピン留めに適用します。公開設定・関連タスク・添付は復元しません。</p>${revisions.map(r => `<details class="revision"><summary>v${r.version} ・ ${esc(new Date(r.updated_at).toLocaleString('ja-JP'))} ・ ${esc(r.title)}</summary><pre>${esc(r.content)}</pre>${button('この版を復元', 'restore-note', id + ':' + r.version + ':' + n.version)}</details>`).join('') || empty('履歴なし')}</div>`; dialog.showModal(); }

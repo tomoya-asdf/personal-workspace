@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone
 use clap::{Parser, Subcommand};
 use dialoguer::{theme::ColorfulTheme, Password};
 use reqwest::{
-    blocking::{Client, Response},
+    blocking::{Body, Client, Response},
     cookie::{CookieStore, Jar},
     Method, Url,
 };
@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     env, fs,
-    io::{self, Read, Write},
-    path::Path,
+    io::{self, Write},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     time::Duration as Wait,
@@ -33,6 +33,7 @@ use notification::{desktop_notification, WatchWorker};
 use profile::Profile;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8080";
+const MAX_ATTACHMENT: u64 = 5_000_000_000;
 
 #[derive(Parser)]
 #[command(
@@ -220,29 +221,25 @@ impl Api {
     fn logout(&self) -> Result<()> {
         self.post("logout", json!({})).map(|_| ())
     }
-    fn upload(&self, nid: &str, path: &Path) -> Result<Value> {
+    fn upload(&self, nid: &str, path: &Path, relative_path: &str) -> Result<Value> {
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow!("無効なファイル名"))?;
-        const MAX_ATTACHMENT: u64 = 10 * 1024 * 1024;
-        let metadata = fs::metadata(path)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ATTACHMENT {
-            bail!("添付は1バイト以上10 MiB以下の通常ファイルを指定してください");
-        }
-        let mut data = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_ATTACHMENT + 1)
-            .read_to_end(&mut data)?;
-        if data.is_empty() || data.len() as u64 > MAX_ATTACHMENT {
-            bail!("添付は1バイト以上10 MiB以下です");
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT {
+            bail!("添付は5 GB以下の通常ファイルを指定してください");
         }
         let mut url = self.endpoint(&format!("notes/{nid}/attachments"))?;
-        url.query_pairs_mut().append_pair("filename", filename);
+        url.query_pairs_mut()
+            .append_pair("filename", filename)
+            .append_pair("path", relative_path);
         let request = self
             .request(Method::POST, url)
             .header("Content-Type", "application/octet-stream")
-            .body(data);
+            .timeout(Wait::from_secs(2 * 60 * 60))
+            .body(Body::sized(file, metadata.len()));
         Self::decode(network::send(request)?)
     }
 }
@@ -637,6 +634,20 @@ fn event_form(old: &Value, state: &Value) -> Result<Value> {
             val(old, "repeat_until"),
         )?
     };
+    let reminder_default = old["reminder_minutes"]
+        .as_u64()
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let reminder = input("予定通知（開始の何分前・空欄でなし）", &reminder_default)?;
+    let reminder_minutes = if reminder.trim().is_empty() {
+        None
+    } else {
+        let minutes = reminder.trim().parse::<u32>()?;
+        if minutes > 10080 {
+            bail!("予定通知は0〜10080分で設定してください");
+        }
+        Some(minutes)
+    };
     let color = field_choice(
         "色",
         &["blue", "green", "purple", "orange", "red"],
@@ -648,7 +659,7 @@ fn event_form(old: &Value, state: &Value) -> Result<Value> {
     let project = projects::select(state, val(old, "project_id"))?;
     let kiosk = boolean("Kioskに公開", enabled(old, "kiosk"))?;
     Ok(
-        json!({"title":title,"all_day":all,"start_at":start_at,"end_at":end_at,"repeat_rule":repeat_rule,"repeat_until":repeat_until,"color":color,"category":category,"description":description,"task_id":task_id,"project_id":project,"kiosk":kiosk}),
+        json!({"title":title,"all_day":all,"start_at":start_at,"end_at":end_at,"repeat_rule":repeat_rule,"repeat_until":repeat_until,"reminder_minutes":reminder_minutes,"color":color,"category":category,"description":description,"task_id":task_id,"project_id":project,"kiosk":kiosk}),
     )
 }
 fn calendar(api: &Api) -> Result<()> {
@@ -784,6 +795,72 @@ fn note_metadata(old: &Value, state: &Value) -> Result<Value> {
         json!({"title":title,"folder":folder,"tags":tags,"task_id":task_id,"project_id":project,"pinned":pinned,"kiosk":kiosk,"content":val(old,"content"),"version":old["version"].as_i64().unwrap_or(1)}),
     )
 }
+fn unlocked_note(api: &Api, note: &Value) -> Result<Value> {
+    if !enabled(note, "locked") {
+        return Ok(note.clone());
+    }
+    let id = val(note, "id");
+    let password = Password::with_theme(&ColorfulTheme::default())
+        .with_prompt("ノートのパスワード")
+        .interact()?;
+    api.post(&format!("notes/{id}/unlock"), json!({"password":password}))?;
+    let state = api.state()?;
+    rows(&state, "notes")
+        .iter()
+        .find(|item| val(item, "id") == id)
+        .cloned()
+        .ok_or_else(|| anyhow!("ノートがありません"))
+}
+
+fn attachment_files(path: &Path) -> Result<Vec<(PathBuf, String)>> {
+    fn collect(
+        path: &Path,
+        root: &Path,
+        files: &mut Vec<(PathBuf, String)>,
+        total: &mut u64,
+    ) -> Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                collect(&entry?.path(), root, files, total)?;
+            }
+        } else if metadata.is_file() {
+            *total = total
+                .checked_add(metadata.len())
+                .ok_or_else(|| anyhow!("添付容量が大きすぎます"))?;
+            if *total > MAX_ATTACHMENT {
+                bail!("1回の添付は5 GBまでです");
+            }
+            let relative = path
+                .strip_prefix(root)?
+                .components()
+                .map(|part| {
+                    part.as_os_str()
+                        .to_str()
+                        .ok_or_else(|| anyhow!("無効なファイル名"))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
+            files.push((path.to_owned(), relative));
+        } else {
+            bail!("通常ファイルまたはフォルダを指定してください");
+        }
+        Ok(())
+    }
+    if fs::symlink_metadata(path)?.is_file() {
+        return Ok(vec![(path.to_owned(), String::new())]);
+    }
+    let path = path.canonicalize()?;
+    let root = path
+        .parent()
+        .ok_or_else(|| anyhow!("フォルダを指定してください"))?;
+    let mut files = Vec::new();
+    collect(&path, root, &mut files, &mut 0)?;
+    if files.is_empty() {
+        bail!("フォルダにファイルがありません");
+    }
+    Ok(files)
+}
 fn notes(api: &Api) -> Result<()> {
     loop {
         let s = api.state()?;
@@ -805,8 +882,9 @@ fn notes(api: &Api) -> Result<()> {
             ("新規作成", "フォルダにノートを追加"),
             ("メタデータ編集", "タイトル・フォルダ・タグ"),
             ("履歴・復元", "以前の版を確認"),
-            ("ファイル添付", "ノートを選択"),
+            ("ファイル・フォルダ添付", "最大5 GB"),
             ("削除", "ノートを選択"),
+            ("パスワードロック", "設定・変更・解除"),
             ("メニューに戻る", ""),
         ];
         match ui::page("ノート", &items, 0, &entries, Some(&api.notices))? {
@@ -817,7 +895,7 @@ fn notes(api: &Api) -> Result<()> {
             }
             Some(1) => {
                 if let Some(n) = choose_row("編集対象", rows(&s, "notes"))? {
-                    edit_file(api, n)?;
+                    edit_file(api, &unlocked_note(api, n)?)?;
                 }
             }
             Some(2) => {
@@ -829,12 +907,16 @@ fn notes(api: &Api) -> Result<()> {
             }
             Some(3) => {
                 if let Some(n) = choose_row("編集対象", rows(&s, "notes"))? {
-                    api.put(&format!("notes/{}", val(n, "id")), note_metadata(n, &s)?)?;
+                    api.put(
+                        &format!("notes/{}", val(n, "id")),
+                        note_metadata(&unlocked_note(api, n)?, &s)?,
+                    )?;
                 }
             }
             Some(4) => {
                 if let Some(n) = choose_row("履歴対象", rows(&s, "notes"))? {
-                    let nid = val(n, "id");
+                    let n = unlocked_note(api, n)?;
+                    let nid = val(&n, "id");
                     let revs = api.get(&format!("notes/{nid}/revisions"))?;
                     let revs = revs.as_array().ok_or_else(|| anyhow!("履歴応答エラー"))?;
                     if revs.is_empty() {
@@ -867,21 +949,34 @@ fn notes(api: &Api) -> Result<()> {
             }
             Some(5) => {
                 if let Some(n) = choose_row("添付対象", rows(&s, "notes"))? {
+                    let mut data = unlocked_note(api, n)?;
                     let nid = val(n, "id");
-                    let path = required("ファイルのパス", "")?;
-                    let a = api.upload(nid, Path::new(&path))?;
-                    let filename = val(&a, "filename").replace(['[', ']', '\\'], "_");
-                    let img = val(&a, "mime").starts_with("image/");
-                    let link = format!(
-                        "{}[{}]({}{})",
-                        if img { "!" } else { "" },
-                        filename,
-                        val(&a, "url"),
-                        if img { "" } else { "?download=1" }
-                    );
-                    println!("{}", clean(&link));
-                    let mut data = n.clone();
-                    data["content"] = json!(format!("{}\n{}\n", val(n, "content"), link));
+                    let path = required("ファイルまたはフォルダのパス", "")?;
+                    let mut content = val(&data, "content").to_owned();
+                    for (file, relative) in attachment_files(Path::new(&path))? {
+                        let a = api.upload(nid, &file, &relative)?;
+                        let label = if relative.is_empty() {
+                            val(&a, "filename")
+                        } else {
+                            &relative
+                        };
+                        let filename = label.replace(['[', ']', '\\'], "_");
+                        let img = val(&a, "mime").starts_with("image/");
+                        let link = format!(
+                            "{}[{}]({}{})",
+                            if img { "!" } else { "" },
+                            filename,
+                            val(&a, "url"),
+                            if img { "" } else { "?download=1" }
+                        );
+                        println!("{}", clean(&link));
+                        if content.encode_utf16().count() + link.encode_utf16().count() + 2
+                            <= 250000
+                        {
+                            content.push_str(&format!("\n{link}\n"));
+                        }
+                    }
+                    data["content"] = json!(content);
                     api.put(&format!("notes/{nid}"), data).context(
                         "ファイルは保存済み。本文との関連付けはWebの添付一覧から確認してください",
                     )?;
@@ -889,8 +984,31 @@ fn notes(api: &Api) -> Result<()> {
             }
             Some(6) => {
                 if let Some(n) = choose_row("削除対象", rows(&s, "notes"))? {
+                    unlocked_note(api, n)?;
                     if boolean("ノート・履歴・添付を削除しますか", false)? {
                         api.delete(&format!("notes/{}", val(n, "id")))?;
+                    }
+                }
+            }
+            Some(7) => {
+                if let Some(n) = choose_row("パスワードロック対象", rows(&s, "notes"))? {
+                    let id = val(n, "id");
+                    let action = pick(
+                        "パスワードロック",
+                        &["設定・変更", "ロック設定を解除", "再ロック", "戻る"],
+                    )?;
+                    if action == 0 {
+                        unlocked_note(api, n)?;
+                        let password = Password::with_theme(&ColorfulTheme::default())
+                            .with_prompt("新しいパスワード（8文字以上）")
+                            .with_confirmation("確認", "パスワードが一致しません")
+                            .interact()?;
+                        api.post(&format!("notes/{id}/lock"), json!({"password":password}))?;
+                    } else if action == 1 {
+                        unlocked_note(api, n)?;
+                        api.post(&format!("notes/{id}/lock"), json!({"password":null}))?;
+                    } else if action == 2 {
+                        api.post(&format!("notes/{id}/lock"), json!({}))?;
                     }
                 }
             }

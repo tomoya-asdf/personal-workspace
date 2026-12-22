@@ -33,16 +33,16 @@ const timerPreferences={focus_minutes:range(1,180),short_break_minutes:range(1,6
 const timerSignal=choices('off','bell','chime');
 const timerSoundFields={start:timerSignal,focus:timerSignal,short:timerSignal,long:timerSignal,tick:choices('off','clock','high-tick')};
 const timerSounds={anyOf:[object(timerSoundFields),{type:'null'}]};
-const notificationPreferences=object({'focus-ended':bool,'break-ended':bool,'cycle-ended':bool},[]);
+const notificationPreferences=object({'focus-ended':bool,'break-ended':bool,'cycle-ended':bool,'calendar-reminder':bool},[]);
 const pushSubscription=object({endpoint:{type:'string',format:'uri'},keys:object({p256dh:str,auth:str})});
 const baseRecord={id,title:str,created_at:dateTime,updated_at:dateTime};
-const attachment=object({id,note_id:id,filename:str,mime:str,size_bytes:int,created_at:dateTime});
+const attachment=object({id,note_id:id,filename:str,relative_path:str,mime:str,size_bytes:range(0,5_000_000_000),created_at:dateTime,password_protected:bool,locked:bool});
 const searchKind=choices(...searchKinds);
 const schemas={
   Error:object({error:str}),
   Task:object({...baseRecord,...taskFields,status:taskStatus,progress:int}),
-  Event:object({...baseRecord,start_at:str,end_at:str,all_day:{enum:[0,1]},category:str}),
-  Note:object({...baseRecord,content:str,folder:str,tags:str,version:int}),
+  Event:object({...baseRecord,start_at:str,end_at:str,all_day:{enum:[0,1]},category:str,reminder_minutes:{anyOf:[range(0,10080),{type:'null'}]}}),
+  Note:object({...baseRecord,content:str,folder:str,tags:str,version:int,password_protected:bool,locked:bool}),
   Project:object({id,name:str,description:str,goal_id:nullableId,created_at:dateTime,updated_at:dateTime}),
   Goal:object({id,...goalFields,created_at:dateTime,updated_at:dateTime}),
   TaskSeries:object({id,...taskFields,first_due_date:date,repeat_rule:repeat,enabled:{enum:[0,1]}}),
@@ -58,7 +58,7 @@ const state=object({...watched,goals:array(ref('Goal')),projects:array(ref('Proj
 const errorDescriptions:Record<number,string>={
   400:'Invalid input',401:'Authentication required or invalid credential',403:'Invalid request origin or mutation header',
   404:'Resource not found',409:'Conflicting state',413:'Payload too large',415:'Unsupported content type',
-  429:'Rate limit exceeded',500:'Server error',503:'Web Push is not configured',
+  423:'Record is password locked',429:'Rate limit exceeded',500:'Server error',503:'Web Push is not configured',
 };
 
 type Options={
@@ -122,7 +122,7 @@ const records:{path:string;name:string;fields:Record<string,Schema>;required:str
     due_date:{type:['string','null']},predecessor_ids:array(id),checklist:array(object({title:str,completed:flag},['title']))},required:['title']},
   {path:'/api/events',name:'event',fields:{title:limited(200),start_at:str,end_at:str,all_day:flag,description:str,
     task_id:nullableId,project_id:nullableId,kiosk:flag,color:choices('blue','green','purple','orange','red'),
-    category:limited(100),repeat_rule:choices('none','daily','weekly','monthly','yearly'),repeat_until:{type:['string','null']}},
+    category:limited(100),repeat_rule:choices('none','daily','weekly','monthly','yearly'),repeat_until:{type:['string','null']},reminder_minutes:{anyOf:[range(0,10080),{type:'null'}]}},
   required:['title','start_at','end_at']},
   {path:'/api/notes',name:'note',fields:{title:limited(200),content:limited(250000),folder:limited(100),tags:limited(300),
     task_id:nullableId,project_id:nullableId,kiosk:flag,pinned:flag},required:['title']},
@@ -140,10 +140,15 @@ add('delete',note+'/trash','Permanently delete a trashed note',{errors:[404]});
 add('get',note+'/revisions','List note revisions',{output:array(object({note_id:id,version:int,title:str,content:str,updated_at:dateTime})),errors:[404]});
 add('post',note+'/revisions/{version}','Restore a note revision',{input:object({version:range(1,2147483646)}),errors:[404,409]});
 add('get',note+'/attachments','List note attachments',{output:array(attachment),errors:[404]});
-add('post',note+'/attachments','Upload an attachment (up to 10 MiB)',{input:binary,rawInput:true,
-  params:[query('filename',str,true)],output:object({id,filename:str,mime:str,size_bytes:int,url:str}),status:201,errors:[400,404,413]});
+add('post',note+'/attachments','Upload an attachment (up to 5 GB)',{input:binary,rawInput:true,
+  params:[query('filename',str,true),query('path',str)],output:object({id,filename:str,relative_path:str,mime:str,size_bytes:int,url:str}),status:201,errors:[400,404,413,423]});
 add('delete',note+'/attachments/{attachmentId}','Delete a note attachment',{errors:[404]});
 add('get','/api/attachments/{id}','Download a note attachment',{rawOutput:true,params:[query('download',{type:'integer',enum:[1]})],errors:[404]});
+for(const resource of [note,'/api/attachments/{id}']){
+  add('get',resource+'/access','Get password lock status',{output:object({password_protected:bool,locked:bool}),errors:[404,423]});
+  add('post',resource+'/unlock','Unlock for the current session',{input:object({password:limited(256)}),errors:[401,404,423,429]});
+  add('post',resource+'/lock','Set, remove or re-engage password lock',{input:object({password:{type:['string','null']}},[]),errors:[404,409,423]});
+}
 
 add('get','/api/devices','List kiosk devices',{output:array(object({id,name:str,created_at:dateTime},['id','name','created_at']))});
 add('post','/api/devices','Generate a kiosk pairing code',{input:object({name:limited(100)}),output:object({id,code:str,expires_at:dateTime}),status:201});

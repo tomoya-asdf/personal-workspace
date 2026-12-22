@@ -4,6 +4,42 @@ import { createECDH, randomBytes } from 'node:crypto';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+test('synchronizes Markdown panes and manages note and file password locks',async({page})=>{
+  const headers={'X-Workspace':'1'};
+  await page.request.post('/api/login',{headers,data:{password:'workspace-browser-fixture'}});
+  const content=Array.from({length:100},(_,i)=>`## Section ${i}\n\nMarkdown preview text ${i}\n`).join('\n');
+  const created=await page.request.post('/api/notes',{headers,data:{title:'ロックとスクロールの確認',content}});
+  const {id}=await created.json();
+  await page.goto('/?view=notes');
+  await page.getByRole('textbox',{name:'検索',exact:true}).fill('ロックとスクロールの確認');
+  await page.getByRole('button',{name:'編集',exact:true}).click();
+  const editor=page.locator('#editor'),source=editor.locator('[name=content]'),preview=editor.locator('#md-preview');
+  await source.evaluate(el=>el.scrollTop=(el.scrollHeight-el.clientHeight)/2);
+  await expect.poll(()=>preview.evaluate(el=>el.scrollTop/(el.scrollHeight-el.clientHeight))).toBeCloseTo(0.5,1);
+  await preview.evaluate(el=>el.scrollTop=el.scrollHeight-el.clientHeight);
+  await expect.poll(()=>source.evaluate(el=>el.scrollTop/(el.scrollHeight-el.clientHeight))).toBeCloseTo(1,1);
+  await editor.locator('#attachment-input').setInputFiles({name:'fixture.bin',mimeType:'application/octet-stream',buffer:Buffer.from('fixture')});
+  const file=editor.locator('.attachment-row').filter({hasText:'fixture.bin'});
+  await expect(file).toBeVisible();
+  await file.getByRole('button',{name:'パスワード設定'}).click();
+  await page.locator('.password-dialog [name=password]').fill('file-lock-fixture');
+  await page.locator('.password-dialog [name=confirmation]').fill('file-lock-fixture');
+  await page.locator('.password-dialog').getByRole('button',{name:'設定',exact:true}).click();
+  await expect(file.getByRole('button',{name:'ロック解除',exact:true})).toBeVisible();
+  await editor.getByRole('button',{name:'保存',exact:true}).click();
+  await page.locator('.note-content').getByRole('button',{name:'パスワード設定'}).click();
+  await page.locator('.password-dialog [name=password]').fill('note-lock-fixture');
+  await page.locator('.password-dialog [name=confirmation]').fill('note-lock-fixture');
+  await page.locator('.password-dialog').getByRole('button',{name:'設定',exact:true}).click();
+  await expect(page.locator('.note-content')).toContainText('パスワードでロックされています');
+  await page.locator('.note-content').getByRole('button',{name:'ロック解除'}).click();
+  await page.locator('.password-dialog [name=password]').fill('note-lock-fixture');
+  await page.locator('.password-dialog').getByRole('button',{name:'解除',exact:true}).click();
+  await expect(page.locator('.note-content')).toContainText('Section 99');
+  await page.request.delete('/api/notes/'+id,{headers});
+  await page.request.delete('/api/notes/'+id+'/trash',{headers});
+});
+
 test('places search and sidebar controls in the top bar and remembers desktop preference', async ({page}) => {
   await page.goto('/');
   await page.locator('#login-form [name=credential]').fill('workspace-browser-fixture');

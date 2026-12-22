@@ -11,6 +11,7 @@ import { notificationRoutes, type PushConfig } from './notifications.ts';
 import { openapi } from './openapi.ts';
 import { projects } from './projects.ts';
 import { records } from './records.ts';
+import { recordLockRoutes } from './record-locks.ts';
 import { configuredOrigin, protectMutation, setSecurityHeaders } from './request-policy.ts';
 import { searchRoutes } from './search.ts';
 import { auth, isAdmin, logout } from './security.ts';
@@ -19,7 +20,7 @@ import { staticPage } from './static.ts';
 import { taskSeries } from './task-series.ts';
 import { timer } from './timer.ts';
 
-const routes=[mcpAdmin,stateRoutes,searchRoutes,notes,records,timer,devices,goals,projects,taskSeries,effort,notificationRoutes];
+const routes=[mcpAdmin,stateRoutes,searchRoutes,recordLockRoutes,notes,records,timer,devices,goals,projects,taskSeries,effort,notificationRoutes];
 
 export function requestHandler(db:Db,password:string,push:PushConfig|null){
   const origin=configuredOrigin();
@@ -47,6 +48,7 @@ export function requestHandler(db:Db,password:string,push:PushConfig|null){
       }
       fail(404,'Not found');
     }catch(error){
+      if(res.headersSent){res.destroy();return;}
       if(error instanceof HttpError){
         if(error.status===413)res.setHeader('Connection','close');
         return json(res,{error:error.message},error.status);

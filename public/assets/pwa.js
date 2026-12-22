@@ -1,6 +1,6 @@
 import { api, errorMessage } from './api.js';
 import { button, esc } from './format.js';
-const labels = { 'focus-ended': '集中終了', 'break-ended': '休憩終了', 'cycle-ended': 'ポモドーロ完了' };
+const labels = { 'focus-ended': '集中終了', 'break-ended': '休憩終了', 'cycle-ended': 'ポモドーロ完了', 'calendar-reminder': 'カレンダー予定' };
 let registration;
 let activeWorker;
 let browserSubscription;
@@ -19,7 +19,7 @@ export function initializePwa(onNotification, flash) {
         navigator.serviceWorker.addEventListener('message', event => {
             if (event.source !== navigator.serviceWorker.controller || event.data?.type !== 'workspace-notification')
                 return;
-            if (event.data.path === '/?view=focus' || event.data.path === '/?view=settings')
+            if (['/?view=focus', '/?view=settings', '/?view=calendar'].includes(event.data.path))
                 onNotification(event.data.path);
         });
     }

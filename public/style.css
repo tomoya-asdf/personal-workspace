@@ -307,6 +307,11 @@ a.note-row { text-decoration: none }
 .appearance label { max-width: 18rem; margin-block-start: 12px }
 
 .notes-reader { max-width: 940px }
+.note-lock-actions, .attachment-actions { flex-wrap: wrap; margin-bottom: 8px }
+.attachment-row { flex-wrap: wrap }
+.attachment-row > a { min-width: min(100%, 180px) }
+.password-dialog { width: min(420px, 94vw) }
+.markdown-editor textarea, .markdown-editor .preview { height: 390px; min-height: 160px; max-height: none; overflow: auto }
 
 .notes-reader .topbar, .notes-reader .header-actions { flex-wrap: wrap }
 

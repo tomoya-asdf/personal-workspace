@@ -18,9 +18,10 @@ const notifications = {
   'focus-ended': '集中時間が終了しました',
   'break-ended': '休憩時間が終了しました',
   'cycle-ended': 'ポモドーロが完了しました',
+  'calendar-reminder': '予定の時間が近づいています',
   test: 'テスト通知を受信しました',
 } satisfies Record<DeliveryKind,string>;
-const kinds = ['focus-ended','break-ended','cycle-ended'] as const satisfies readonly NotificationKind[];
+const kinds = ['focus-ended','break-ended','cycle-ended','calendar-reminder'] as const satisfies readonly NotificationKind[];
 const batchSize = 12;
 const maxAttempts = 5;
 const iso = (time:number) => new Date(time).toISOString();
@@ -78,11 +79,11 @@ const enabledFor = `d.enabled=1 AND (requested.kind='test' OR (
   AND NOT EXISTS (SELECT 1 FROM push_device_preferences p WHERE p.device_id=d.id AND p.kind=requested.kind AND p.enabled=0)
 ))`;
 
-export async function enqueueNotification(db:Queries,kind:DeliveryKind,eventId:string,occurredAt:number,time:number,deviceId?:string) {
+export async function enqueueNotification(db:Queries,kind:DeliveryKind,eventId:string,occurredAt:number,time:number,deviceId?:string,message?:string) {
   const expiresAt=occurredAt+(kind==='test'?120_000:300_000);
   if(expiresAt<=time)return;
-  const target=kind==='test'?'/?view=settings':'/?view=focus';
-  const payload=JSON.stringify({body:notifications[kind],target,tag:hash(eventId).slice(0,32)});
+  const target=kind==='test'?'/?view=settings':kind==='calendar-reminder'?'/?view=calendar':'/?view=focus';
+  const payload=JSON.stringify({body:message??notifications[kind],target,tag:hash(eventId).slice(0,32)});
   await db.run(`INSERT INTO push_deliveries (event_id,device_id,kind,payload,expires_at,next_attempt_at)
     SELECT ?,d.id,requested.kind,?,?,? FROM push_devices d
     CROSS JOIN (SELECT CAST(? AS TEXT) AS kind) requested

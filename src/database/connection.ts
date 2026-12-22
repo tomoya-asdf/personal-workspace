@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 
 export type Driver = 'sqlite' | 'postgres';
-export type Value = string | number | null;
+export type Value = string | number | null | Buffer;
 export interface Queries {
   all<T extends object = Record<string, unknown>>(sql:string, params?:Value[]):Promise<T[]>;
   run(sql:string, params?:Value[]):Promise<number>;

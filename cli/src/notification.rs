@@ -1,6 +1,6 @@
 use super::{clean, enabled, jst, rows, timer_audio, unauthorized, val, Api};
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Duration, Months, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -34,14 +34,36 @@ fn show_desktop_notification(_title: &str, _body: &str, _silent: bool) -> Result
 }
 
 fn next_occurrences(e: &Value, now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
-    if enabled(e, "all_day") {
-        return vec![];
-    }
-    let Ok(origin) = DateTime::parse_from_rfc3339(val(e, "start_at")) else {
+    let lead = match e.get("reminder_minutes") {
+        None => 5,
+        Some(value) => match value.as_i64() {
+            Some(minutes @ 0..=10080) => minutes,
+            _ => return vec![],
+        },
+    };
+    let origin = if enabled(e, "all_day") {
+        if e.get("reminder_minutes").is_none() {
+            return vec![];
+        }
+        NaiveDate::parse_from_str(val(e, "start_at"), "%Y-%m-%d")
+            .ok()
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .and_then(|date| jst().from_local_datetime(&date).single())
+    } else {
+        DateTime::parse_from_rfc3339(val(e, "start_at"))
+            .ok()
+            .map(|date| date.with_timezone(&jst()))
+    };
+    let Some(origin) = origin else {
         return vec![];
     };
-    let origin = origin.with_timezone(&jst());
-    let current = now.with_timezone(&jst());
+    let upper = now + Duration::minutes(lead);
+    let lower = if e.get("reminder_minutes").is_some() {
+        upper - Duration::minutes(5)
+    } else {
+        now
+    };
+    let current = lower.with_timezone(&jst());
     let rule = val(e, "repeat_rule");
     let diff = (current.date_naive() - origin.date_naive())
         .num_days()
@@ -80,7 +102,7 @@ fn next_occurrences(e: &Value, now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
                 continue;
             }
             let t = d.with_timezone(&Utc);
-            if t >= now && t <= now + Duration::minutes(5) {
+            if t >= lower && t <= upper {
                 out.push(t);
             }
         }
@@ -211,7 +233,7 @@ fn watch(api: &Api, signal: mpsc::Receiver<WatchSignal>, audio: mpsc::Sender<tim
                 for e in rows(&s, "events") {
                     for at in next_occurrences(e, now) {
                         if seen.insert(format!("event:{}:{}", val(e, "id"), at.timestamp())) {
-                            notify(api, "5分以内の予定", val(e, "title"), false);
+                            notify(api, "予定通知", val(e, "title"), false);
                         }
                     }
                 }

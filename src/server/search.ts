@@ -6,7 +6,7 @@ const entries:Record<SearchKind,string>={
   goals:"SELECT 'goals' AS kind,id,title,description AS content,COALESCE(due_date,'') AS metadata,updated_at FROM goals",
   tasks:"SELECT 'tasks' AS kind,id,title,description AS content,category AS metadata,updated_at FROM tasks",
   events:"SELECT 'events' AS kind,id,title,description AS content,category AS metadata,updated_at FROM events",
-  notes:"SELECT 'notes' AS kind,id,title,content,folder || ' ' || tags AS metadata,updated_at FROM notes WHERE deleted_at IS NULL",
+  notes:"SELECT 'notes' AS kind,id,title,content,folder || ' ' || tags AS metadata,updated_at FROM notes WHERE deleted_at IS NULL AND password_hash IS NULL",
   projects:"SELECT 'projects' AS kind,id,name AS title,description AS content,'' AS metadata,updated_at FROM projects",
 };
 export const searchKinds=Object.keys(entries) as SearchKind[];

@@ -30,11 +30,20 @@ export async function api<T=unknown>(path:string,method='GET',data?:object):Prom
   return responseJson<T>(response);
 }
 
-export async function upload<T>(path:string,file:File):Promise<T> {
-  const response=await fetch('/api'+path,{
-    method:'POST',
-    headers:{'X-Workspace':'1','Content-Type':'application/octet-stream'},
-    body:file,
+export async function upload<T>(path:string,file:File,progress?:(loaded:number)=>void):Promise<T> {
+  return new Promise((resolve,reject)=>{
+    const request=new XMLHttpRequest();
+    request.open('POST','/api'+path);
+    request.setRequestHeader('X-Workspace','1');
+    request.setRequestHeader('Content-Type','application/octet-stream');
+    request.responseType='json';
+    request.upload.onprogress=event=>progress?.(event.loaded);
+    request.onerror=()=>reject(new Error('アップロードの通信エラー'));
+    request.onabort=()=>reject(new Error('アップロードを中止しました'));
+    request.onload=()=>{
+      if(request.status>=200&&request.status<300)resolve(request.response as T);
+      else reject(new ApiError(request.status,request.response?.error||'アップロードに失敗しました'));
+    };
+    request.send(file);
   });
-  return responseJson<T>(response);
 }

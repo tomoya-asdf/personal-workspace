@@ -54,10 +54,13 @@ export function renderTrash(trash) {
     ${rows.join('') || empty('ゴミ箱は空です')}</section>`;
 }
 function noteContent(n, tasks, readOnly) {
+    if (n.locked)
+        return `<section class="panel note-content"><div class="panel-head"><h2>🔒 ${esc(n.title)}</h2></div><p>パスワードでロックされています。</p>${button('ロック解除', 'unlock-note', n.id, 'primary')}</section>`;
+    const lockControls = readOnly ? '' : n.password_protected ? button('再ロック', 'relock-note', n.id) + button('パスワード変更', 'set-note-lock', n.id) + button('ロック設定を解除', 'remove-note-lock', n.id) : button('パスワード設定', 'set-note-lock', n.id);
     return `<section class="panel note-content"><div class="panel-head"><div><p class="eyebrow">${esc(n.folder || '未分類')}</p><h2>${esc(n.title)}</h2></div>
     <div class="row">${readOnly ? '' : `<a class="secondary" href="${esc(notesReaderUrl(n.id))}">閲覧専用で開く</a>${button('履歴', 'open-note-history', n.id)}`}
       ${button('MD出力', 'export-note', n.id)}${readOnly ? '' : button('編集', 'edit-note', n.id, 'primary')}</div></div>
-    <div class="markdown">${markdown(n.content)}</div><p class="muted small">更新 ${dateLabel(n.updated_at)}${n.kiosk ? ' ・ Kiosk表示' : ''}${n.task_id ? ' ・ 関連タスク ' + esc(tasks.find(t => t.id === n.task_id)?.title || '') : ''}</p></section>`;
+    ${lockControls ? `<div class="row note-lock-actions">${lockControls}</div>` : ''}<div class="markdown">${markdown(n.content)}</div><p class="muted small">更新 ${dateLabel(n.updated_at)}${n.kiosk ? ' ・ Kiosk表示' : ''}${n.task_id ? ' ・ 関連タスク ' + esc(tasks.find(t => t.id === n.task_id)?.title || '') : ''}</p></section>`;
 }
 export function renderNotes({ notes, tasks, search, noteId, noteFolder, missingNote, expandedFolders, sort, readOnly = false }) {
     if (readOnly && noteId) {
@@ -80,7 +83,7 @@ export function renderNotes({ notes, tasks, search, noteId, noteFolder, missingN
         ${Object.entries(noteSortLabels).map(([value, label]) => `<option value="${value}" ${sort === value ? 'selected' : ''}>${label}</option>`).join('')}
       </select></label>
       <div id="note-list">${list.map(item => {
-        const label = `<strong>${item.pinned ? '★ ' : ''}${esc(item.title)}</strong><small>${esc(item.folder || '未分類')}${item.tags ? ' ・ ' + esc(item.tags) : ''}</small>`;
+        const label = `<strong>${item.pinned ? '★ ' : ''}${item.password_protected ? '🔒 ' : ''}${esc(item.title)}</strong><small>${esc(item.folder || '未分類')}${item.tags ? ' ・ ' + esc(item.tags) : ''}</small>`;
         return readOnly ? `<a class="note-row" href="${esc(notesReaderUrl(item.id))}">${label}</a>` :
             `<button class="note-row ${n?.id === item.id ? 'chosen' : ''}" data-act="select-note" data-id="${esc(item.id)}" aria-pressed="${n?.id === item.id}">${label}</button>`;
     }).join('') || empty('該当するノートはありません')}</div>

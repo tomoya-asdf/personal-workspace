@@ -6,6 +6,8 @@ import { dispatchNotifications, loadPushConfig } from './server/notifications.ts
 import { requestHandler } from './server/router.ts';
 import { startTaskSeries } from './server/task-series.ts';
 import { advanceTimer } from './server/timer.ts';
+import { verifyStorageKey } from './server/attachment-storage.ts';
+import { advanceCalendarReminders } from './server/calendar-reminders.ts';
 
 const password=process.env.APP_PASSWORD??'';
 if(password.trim().length<8||password==='change-me-local') {
@@ -15,12 +17,16 @@ if(password.trim().length<8||password==='change-me-local') {
 const push=loadPushConfig();
 const db=await openDb();
 await migrate(db);
+await db.transaction(tx=>verifyStorageKey(tx));
 const server=createServer(requestHandler(db,password,push));
+server.requestTimeout=2*60*60*1000;
 await db.transaction(tx=>advanceTimer(tx));
 const stopBackups=startBackups(db);
 const stopTaskSeries=startTaskSeries(db);
 const stopTimer=runPeriodically('Timer',1000,()=>db.transaction(tx=>advanceTimer(tx)));
 const stopPush=push?runPeriodically('Web Push',2000,()=>dispatchNotifications(db,push)):undefined;
+const stopCalendar=push?runPeriodically('Calendar reminders',15_000,()=>db.transaction(tx=>advanceCalendarReminders(tx))):undefined;
+const stopUploads=runPeriodically('Incomplete uploads',60*60*1000,()=>db.run('DELETE FROM attachments WHERE complete=0 AND created_at<?',[new Date(Date.now()-3*60*60*1000).toISOString()]));
 
 function runPeriodically(label:string,interval:number,work:()=>Promise<unknown>) {
   let pending:Promise<unknown>|undefined;
@@ -41,6 +47,6 @@ let stopping=false;
 for(const signal of ['SIGTERM','SIGINT'] as const)process.on(signal,()=>{
   if(stopping)return;
   stopping=true;
-  const servicesStopped=Promise.all([stopBackups(),stopTaskSeries(),stopTimer(),stopPush?.()]);
+  const servicesStopped=Promise.all([stopBackups(),stopTaskSeries(),stopTimer(),stopPush?.(),stopCalendar?.(),stopUploads()]);
   server.close(()=>{void servicesStopped.then(()=>db.close()).finally(()=>process.exit(0));});
 });

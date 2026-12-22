@@ -36,7 +36,7 @@ self.addEventListener('fetch', event => {
 });
 
 function targetPath(value) {
-  return value === '/?view=focus' || value === '/?view=settings' ? value : '/';
+  return ['/?view=focus','/?view=settings','/?view=calendar'].includes(value) ? value : '/';
 }
 
 self.addEventListener('push', event => {

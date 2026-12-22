@@ -9,6 +9,7 @@ import { addGoals } from './migrations/007-goals.ts';
 import { addTimerSounds } from './migrations/008-timer-sounds.ts';
 
 import { addMcp } from './migrations/009-mcp.ts';
+import { addStorageAndReminders } from './migrations/010-storage-reminders.ts';
 
 const migrations = [
   {version:1, name:'initial schema', up:applySchema},
@@ -20,6 +21,7 @@ const migrations = [
   {version:7, name:'goals and project links', up:addGoals},
   {version:8, name:'shared timer sounds', up:addTimerSounds},
   {version:9, name:'MCP settings, credentials and call audit', up:addMcp},
+  {version:10, name:'encrypted attachment storage, record locks and calendar reminders', up:addStorageAndReminders},
 ];
 
 export async function migrate(db:Db) {

@@ -11,7 +11,7 @@ const files=new Set([
   '/assets/preferences.js','/assets/timer-sounds.js','/assets/search.js',
   '/assets/shortcuts.js','/assets/command-palette.js',
   '/assets/goal-view.js','/assets/theme.js',
-  '/assets/notes/markdown.js','/assets/notes/view.js',
+  '/assets/notes/markdown.js','/assets/notes/view.js','/assets/notes/locks.js','/assets/notes/scroll-sync.js',
   '/sounds/bell.wav','/sounds/chime.wav','/sounds/clock-0.wav','/sounds/clock-1.wav',
   '/sounds/high-tick-0.wav','/sounds/high-tick-1.wav',
 ]);

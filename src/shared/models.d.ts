@@ -102,6 +102,7 @@ export interface Event extends RecordDates {
   task_id: string | null;
   repeat_rule: RepeatRule;
   repeat_until: string | null;
+  reminder_minutes?: number | null;
 }
 
 interface NoteFields {
@@ -118,6 +119,8 @@ interface NoteFields {
 
 export interface Note extends RecordDates, NoteFields {
   deleted_at: string | null;
+  password_protected?: boolean;
+  locked?: boolean;
 }
 
 export interface TrashedNote extends Note {
@@ -132,12 +135,15 @@ export interface Attachment {
   id: string;
   note_id: string;
   filename: string;
+  relative_path: string;
+  password_protected?: boolean;
+  locked?: boolean;
   mime: string;
   size_bytes: number;
   created_at: string;
 }
 
-export type UploadedAttachment = Pick<Attachment, 'id' | 'filename' | 'mime' | 'size_bytes'> & {url:string};
+export type UploadedAttachment = Pick<Attachment, 'id' | 'filename' | 'relative_path' | 'mime' | 'size_bytes'> & {url:string};
 
 export interface Device {
   id: string;
@@ -199,7 +205,7 @@ export type ActiveTimer = TimerSession & {
   next_phase:TimerPhase|null;
 };
 
-export type NotificationKind = 'focus-ended' | 'break-ended' | 'cycle-ended';
+export type NotificationKind = 'focus-ended' | 'break-ended' | 'cycle-ended' | 'calendar-reminder';
 export type NotificationPreferences = Record<NotificationKind,boolean>;
 export interface PushDevice {
   id: string;

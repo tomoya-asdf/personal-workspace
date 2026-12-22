@@ -6,6 +6,8 @@ import { now } from './security.ts';
 import { projectId } from './projects.ts';
 import { assertTaskCompletion, saveTaskDetails } from './task-graph.ts';
 import { choice, date, flag, instant, integer, taskId, text } from './validation.ts';
+import { requireUnlocked } from './record-locks.ts';
+import type { IncomingMessage } from 'node:http';
 export type Table='tasks'|'events'|'notes';
 
 async function fields(db:Queries,table:Table,b:Record<string,unknown>):Promise<Record<string,Value>>{
@@ -24,7 +26,8 @@ async function fields(db:Queries,table:Table,b:Record<string,unknown>):Promise<R
   const repeat_rule=choice(b.repeat_rule,['none','daily','weekly','monthly','yearly'],'none');
   const repeat_until=repeat_rule==='none'?null:date(b.repeat_until);
   if(repeat_until&&repeat_until<(all_day?start_at:new Date(Date.parse(start_at)+9*3600000).toISOString().slice(0,10)))fail(400,'繰り返し終了日が開始日より前です');
-  return {...common,start_at,end_at,all_day,repeat_rule,repeat_until,color:choice(b.color,['blue','green','purple','orange','red'],'blue'),description:text(b.description,20000),task_id:await taskId(db,b.task_id),...category,kiosk:flag(b.kiosk)};
+  const reminder:Record<string,Value>=b.reminder_minutes===undefined?{}:{reminder_minutes:b.reminder_minutes===null||b.reminder_minutes===''?null:integer(b.reminder_minutes,0,10080)};
+  return {...common,start_at,end_at,all_day,repeat_rule,repeat_until,color:choice(b.color,['blue','green','purple','orange','red'],'blue'),description:text(b.description,20000),task_id:await taskId(db,b.task_id),...category,...reminder,kiosk:flag(b.kiosk)};
 }
 
 export async function createRecord(db:Db,table:Table,input:Record<string,unknown>,newId:string=randomUUID(),signal?:AbortSignal){
@@ -47,10 +50,12 @@ export async function createRecord(db:Db,table:Table,input:Record<string,unknown
 }
 
 export async function changeRecord(db:Db,table:Table,id:string,input:Record<string,unknown>|null,expected?:string,
-    signal?:AbortSignal,complete=false){
+    signal?:AbortSignal,complete=false,req?:IncomingMessage){
   const note=table==='notes';
   await db.transaction(async transaction=>{
     signal?.throwIfAborted();
+    const protectedNote=note?(await transaction.all<{password_hash:string|null}>('SELECT password_hash FROM notes WHERE id=? AND deleted_at IS NULL',[id]))[0]:undefined;
+    if(protectedNote)requireUnlocked(protectedNote.password_hash,'notes',id,req);
     if(expected!==undefined){
       const [current]=await transaction.all<{updated_at:string}>(`SELECT updated_at FROM ${table} WHERE id=?`+
         (note?' AND deleted_at IS NULL':''),[id]);
@@ -66,6 +71,7 @@ export async function changeRecord(db:Db,table:Table,id:string,input:Record<stri
     }else{
       const version=note?integer(input.version,1,2147483646,0):0;
       const data:Record<string,Value>=complete?{status:'done'}:await fields(transaction,table,input);
+      if(protectedNote?.password_hash)data.kiosk=0;
       if(table==='tasks'){
         const [current]=await transaction.all<{completed_at:string|null}>('SELECT completed_at FROM tasks WHERE id=?',[id]);
         data.completed_at=data.status==='done'?current?.completed_at??time:null;
@@ -90,7 +96,7 @@ export async function records({db,req,res,p,m}:RequestContext) {
   if(!match)return;
   const table=match[1] as Table;
   const id=match[2];
-  if(m==='DELETE'&&id)return json(res,await changeRecord(db,table,id,null));
+  if(m==='DELETE'&&id)return json(res,await changeRecord(db,table,id,null,undefined,undefined,false,req));
   if(m==='POST'&&!id)return json(res,await createRecord(db,table,await body(req)),201);
-  if(m==='PUT'&&id)return json(res,await changeRecord(db,table,id,await body(req)));
+  if(m==='PUT'&&id)return json(res,await changeRecord(db,table,id,await body(req),undefined,undefined,false,req));
 }

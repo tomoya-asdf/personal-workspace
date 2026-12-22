@@ -4,9 +4,35 @@ import { test } from 'node:test';
 import { generateVapidKeys } from './generate-vapid.mjs';
 import { openDb, migrate } from '../src/db.ts';
 import { advanceTimer } from '../src/server/timer.ts';
+import { advanceCalendarReminders } from '../src/server/calendar-reminders.ts';
 import { dispatchNotifications, enqueueNotification, loadPushConfig } from '../src/server/notifications.ts';
 
 const iso = time => new Date(time).toISOString();
+
+test('calendar reminders honor JST all-day and recurring starts, lead time and deduplication',async()=>{
+  process.env.DB_DRIVER='sqlite';
+  process.env.SQLITE_PATH=':memory:';
+  const db=await openDb();
+  try{
+    await migrate(db);
+    const now=Date.parse('2026-12-21T14:50:00Z');
+    await db.run("INSERT INTO push_devices (id,name,endpoint,p256dh,auth,vapid_key,created_at) VALUES ('one','one','https://fcm.googleapis.com/fcm/send/one','key','auth','vapid',?)",[iso(now)]);
+    const insert=async(id,start,end,allDay,repeat,minutes,until=null)=>db.run(
+      'INSERT INTO events (id,title,start_at,end_at,all_day,repeat_rule,repeat_until,reminder_minutes,color,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+      [id,id,start,end,allDay,repeat,until,minutes,'blue',iso(now),iso(now)]);
+    await insert('all-day','2026-12-22','2026-12-23',1,'none',10);
+    await insert('daily','2026-12-20T15:00:00.000Z','2026-12-20T16:00:00.000Z',0,'daily',10,'2026-12-22');
+    await insert('later','2026-12-21T16:00:00.000Z','2026-12-21T17:00:00.000Z',0,'none',10);
+    await insert('disabled','2026-12-21T15:00:00.000Z','2026-12-21T16:00:00.000Z',0,'none',null);
+    await db.transaction(tx=>advanceCalendarReminders(tx,now));
+    await db.transaction(tx=>advanceCalendarReminders(tx,now+1000));
+    const queued=await db.all('SELECT kind,payload FROM push_deliveries ORDER BY event_id');
+    assert.equal(queued.length,2);
+    assert.ok(queued.every(row=>row.kind==='calendar-reminder'&&JSON.parse(row.payload).target==='/?view=calendar'));
+    assert.deepEqual(queued.map(row=>JSON.parse(row.payload).body),['all-day（10分前）','daily（10分前）']);
+    assert.equal((await db.all('SELECT event_id FROM calendar_reminders')).length,2);
+  }finally{await db.close();}
+});
 
 test('notification delivery honors settings, claims, retries, expiry and invalid subscriptions', async t => {
   process.env.DB_DRIVER='sqlite';

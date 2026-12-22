@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { fail, type RequestContext } from './http.ts';
 
 const windowSeconds=300;
-const limits={login:{address:10,total:100},pairing:{address:20,total:200}} as const;
+const limits={login:{address:10,total:100},pairing:{address:20,total:200},'record-lock':{address:10,total:100}} as const;
 type Action=keyof typeof limits;
 
 function addressBucket({req}:RequestContext,action:Action) {
