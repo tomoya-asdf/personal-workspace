@@ -65,6 +65,10 @@ workspace timer
 
 更新前に DB をバックアップしてください。外部バックアップは既定でオフです。[更新・バックアップ・復元](docs/migration.md)
 
+### 添付アップロード（Cloudflare / Nginx）
+
+WebとCLIは分割送信に対応します。[再開・容量・プロキシ設定](docs/attachment-uploads.md) を参照してください。
+
 ### VPS で Web Push を有効にする
 
 1. HTTPS で公開し、`APP_ORIGIN` に公開オリジンを指定します。

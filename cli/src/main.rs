@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone
 use clap::{Parser, Subcommand};
 use dialoguer::{theme::ColorfulTheme, Password};
 use reqwest::{
-    blocking::{Body, Client, Response},
+    blocking::{Client, Response},
     cookie::{CookieStore, Jar},
     Method, Url,
 };
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -226,21 +226,104 @@ impl Api {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow!("無効なファイル名"))?;
-        let file = fs::File::open(path)?;
+        let mut file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT {
             bail!("添付は5 GB以下の通常ファイルを指定してください");
         }
-        let mut url = self.endpoint(&format!("notes/{nid}/attachments"))?;
-        url.query_pairs_mut()
-            .append_pair("filename", filename)
-            .append_pair("path", relative_path);
-        let request = self
-            .request(Method::POST, url)
-            .header("Content-Type", "application/octet-stream")
-            .timeout(Wait::from_secs(2 * 60 * 60))
-            .body(Body::sized(file, metadata.len()));
-        Self::decode(network::send(request)?)
+        // The existing ring dependency provides random IDs and SHA-256.
+        use ring::rand::SecureRandom;
+        fn hex(bytes: &[u8]) -> String {
+            bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join("")
+        }
+        fn retry<T>(mut send: impl FnMut() -> Result<T>) -> Result<T> {
+            for attempt in 0..4 {
+                match send() {
+                    Ok(value) => return Ok(value),
+                    Err(error) => {
+                        let transient = error.downcast_ref::<ApiStatus>().map_or_else(
+                            || {
+                                error.is::<network::RetryableTransport>()
+                                    || error.chain().any(|e| {
+                                        e.downcast_ref::<reqwest::Error>().is_some_and(|r| {
+                                            r.is_timeout() || r.is_connect() || r.is_body() || r.is_request() || r.is_decode()
+                                        })
+                                    })
+                            },
+                            |s| s.0.is_server_error() || matches!(s.0.as_u16(), 408 | 429),
+                        );
+                        if attempt == 3 || !transient {
+                            return Err(error);
+                        }
+                        std::thread::sleep(Wait::from_millis(500 * (1 << attempt)));
+                    }
+                }
+            }
+            unreachable!()
+        }
+        let mut random = [0_u8; 16];
+        ring::rand::SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| anyhow!("乱数生成に失敗しました"))?;
+        random[6] = (random[6] & 15) | 64;
+        random[8] = (random[8] & 63) | 128;
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            hex(&random[..4]),
+            hex(&random[4..6]),
+            hex(&random[6..8]),
+            hex(&random[8..10]),
+            hex(&random[10..])
+        );
+        let base = format!("notes/{nid}/attachment-uploads/{id}");
+        let total = metadata.len();
+        let state = retry(|| {
+            self.post(
+                &base,
+                json!({"filename":filename,"relative_path":relative_path,"size_bytes":total}),
+            )
+        })?;
+        let unit = state["chunk_bytes"]
+            .as_u64()
+            .filter(|n| (1_048_576..=33_554_432).contains(n) && n % 1_048_576 == 0)
+            .ok_or_else(|| anyhow!("無効なチャンクサイズ"))?;
+        let mut sent = 0_u64;
+        let mut index = 0_u64;
+        let transfer = (|| -> Result<()> {
+            while sent < total {
+                let size = unit.min(total - sent) as usize;
+                let mut bytes = vec![0_u8; size];
+                file.read_exact(&mut bytes)?;
+                let digest = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+                let url = self.endpoint(&format!("{base}/{index}?sha256={digest}"))?;
+                retry(|| {
+                    let request = self
+                        .request(Method::PUT, url.clone())
+                        .header("Content-Type", "application/octet-stream")
+                        .timeout(Wait::from_secs(120))
+                        .body(bytes.clone());
+                    Self::decode(network::send(request)?)
+                })?;
+                sent += size as u64;
+                index += 1;
+                eprintln!("添付: {sent}/{total} bytes");
+            }
+            if file.metadata()?.len() != total || file.metadata()?.modified()? != metadata.modified()? {
+                bail!("送信中にファイルが変更されました");
+            }
+            Ok(())
+        })();
+        if let Err(error) = transfer {
+            let _ = self.delete(&base);
+            return Err(error);
+        }
+        // Do not cancel on an ambiguous completion response; the server may have committed.
+        retry(|| self.post(&format!("{base}/complete"), json!({})))
+            .with_context(|| format!("保存結果を添付一覧で確認してください (upload ID: {id})"))
     }
 }
 

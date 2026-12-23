@@ -27,6 +27,8 @@
 
 メニューの「目標」から目標の作成・編集と関連プロジェクトへの移動ができます。接続先の変更とログアウトもメニューで行います。全コマンドは `workspace --help`。
 
+ノートの添付は0.4.0以降のサーバーと同じチャンクAPIを使い、5 GBまでのファイルを分割送信します。通信失敗時は同じチャンクを最大3回再送します。CLI終了後の途中再開には対応していません。[添付アップロード](https://github.com/tomoya-asdf/personal-workspace/blob/main/docs/attachment-uploads.md)
+
 ## 社内ネットワーク
 
 OS の CA、Windows・macOS の手動プロキシ、`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` に対応します。

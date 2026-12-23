@@ -1,3 +1,4 @@
+import { uploadAttachment } from './attachment-upload.js';
 export class ApiError extends Error {
     status;
     constructor(status, message) {
@@ -26,6 +27,8 @@ export async function api(path, method = 'GET', data) {
     return responseJson(response);
 }
 export async function upload(path, file, progress) {
+    if (/^\/notes\/[a-f0-9-]+\/attachments(?:\?|$)/.test(path))
+        return uploadAttachment(path, file, progress);
     return new Promise((resolve, reject) => {
         const request = new XMLHttpRequest();
         request.open('POST', '/api' + path);

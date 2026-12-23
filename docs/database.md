@@ -23,6 +23,8 @@ erDiagram
   NOTES ||--o{ NOTE_REVISIONS : snapshots
   NOTES ||--o{ ATTACHMENTS : contains
   ATTACHMENTS ||--o{ ATTACHMENT_CHUNKS : stores
+  ATTACHMENTS ||--o| ATTACHMENT_UPLOADS : stages
+  ATTACHMENT_UPLOADS ||--o{ ATTACHMENT_UPLOAD_PARTS : acknowledges
   EVENTS ||--o{ CALENDAR_REMINDERS : schedules
 ```
 
@@ -45,5 +47,6 @@ erDiagram
 | 8 | タイマー音設定 |
 | 9 | MCP設定・認証情報・監査ログ |
 | 10 | 添付暗号化・分割保存、パスワードロック、カレンダー通知 |
+| 11 | 添付の再開可能な受信セッションとSHA-256受信記録 |
 
 移行は起動時にDBロック下で実行し、`schema_migrations` に記録します。失敗時はロールバックします。バージョン5への移行では進行中のサイクル設定を引き継ぎます。
