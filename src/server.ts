@@ -6,6 +6,7 @@ import { dispatchNotifications, loadPushConfig } from './server/notifications.ts
 import { requestHandler } from './server/router.ts';
 import { startTaskSeries } from './server/task-series.ts';
 import { advanceTimer } from './server/timer.ts';
+import { cleanupAttachmentUploads } from './server/attachment-uploads.ts';
 import { verifyStorageKey } from './server/attachment-storage.ts';
 import { advanceCalendarReminders } from './server/calendar-reminders.ts';
 
@@ -26,7 +27,7 @@ const stopTaskSeries=startTaskSeries(db);
 const stopTimer=runPeriodically('Timer',1000,()=>db.transaction(tx=>advanceTimer(tx)));
 const stopPush=push?runPeriodically('Web Push',2000,()=>dispatchNotifications(db,push)):undefined;
 const stopCalendar=push?runPeriodically('Calendar reminders',15_000,()=>db.transaction(tx=>advanceCalendarReminders(tx))):undefined;
-const stopUploads=runPeriodically('Incomplete uploads',60*60*1000,()=>db.run('DELETE FROM attachments WHERE complete=0 AND created_at<?',[new Date(Date.now()-3*60*60*1000).toISOString()]));
+const stopUploads=runPeriodically('Incomplete uploads',15*60*1000,()=>cleanupAttachmentUploads(db));
 
 function runPeriodically(label:string,interval:number,work:()=>Promise<unknown>) {
   let pending:Promise<unknown>|undefined;

@@ -11,6 +11,7 @@ import { addTimerSounds } from './migrations/008-timer-sounds.ts';
 import { addMcp } from './migrations/009-mcp.ts';
 import { addStorageAndReminders } from './migrations/010-storage-reminders.ts';
 
+import { addAttachmentUploads } from './migrations/011-attachment-uploads.ts';
 const migrations = [
   {version:1, name:'initial schema', up:applySchema},
   {version:2, name:'note trash', up:addNoteTrash},
@@ -22,6 +23,7 @@ const migrations = [
   {version:8, name:'shared timer sounds', up:addTimerSounds},
   {version:9, name:'MCP settings, credentials and call audit', up:addMcp},
   {version:10, name:'encrypted attachment storage, record locks and calendar reminders', up:addStorageAndReminders},
+  {version:11, name:'resumable attachment uploads', up:addAttachmentUploads},
 ];
 
 export async function migrate(db:Db) {

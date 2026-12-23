@@ -129,6 +129,21 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
       assert.ok(chunks.every(chunk=>chunk.data.length<2048));
       assert.ok(chunks.every(chunk=>!Buffer.from(chunk.data).equals(large.subarray(0,chunk.data.length))));
     }finally{await storage.close();}
+    const uploadId=randomUUID(),uploadPath='/notes/'+protectedId+'/attachment-uploads/'+uploadId;
+    const uploadMeta={filename:'new.bin',relative_path:'folder/new.bin',size_bytes:3};
+    await req(uploadPath,'POST',uploadMeta,'',401);
+    await req(uploadPath,'POST',uploadMeta,admin,403,false);
+    await req(uploadPath,'POST',uploadMeta);
+    await req(uploadPath+'/complete','POST',{},admin,409);
+    const payload=Buffer.from('abc');
+    const part=await fetchFixture(base+'/api'+uploadPath+'/0?sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',{
+      method:'PUT',headers:{cookie:admin,'X-Workspace':'1','Content-Type':'application/octet-stream'},body:payload,
+    });
+    assert.equal(part.status,200);
+    const newFile=(await req(uploadPath+'/complete','POST',{})).j;
+    assert.equal(newFile.relative_path,'folder/new.bin');
+    assert.deepEqual(Buffer.from(await (await fetchFixture(base+newFile.url,{headers:{cookie:admin}})).arrayBuffer()),payload);
+    await req('/notes/'+protectedId+'/attachments/'+newFile.id,'DELETE');
     await req('/attachments/'+largeFile.id+'/lock','POST',{password:'file-secret'});
     assert.equal((await fetchFixture(base+largeFile.url,{headers:{cookie:admin}})).status,423);
     await req('/attachments/'+largeFile.id+'/unlock','POST',{password:'wrong-pass'},admin,401);
@@ -235,7 +250,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     await start();
     const check=await openDb();
     try{
-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8,9,10]);
+      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8,9,10,11]);
     }finally{await check.close();}
     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
     await req(trashPath+'/restore','POST');

@@ -90,6 +90,18 @@ pub(crate) fn client(timeout: Duration) -> Result<ClientBuilder> {
     Ok(builder)
 }
 
+// Keep the safe user-facing diagnostic while retaining retry classification.
+#[derive(Debug)]
+pub(crate) struct RetryableTransport(&'static str);
+
+impl std::fmt::Display for RetryableTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RetryableTransport {}
+
 pub(crate) fn send(request: RequestBuilder) -> Result<Response> {
     let response = request.send().map_err(|error| {
         let mut cause = std::error::Error::source(&error);
@@ -103,7 +115,9 @@ pub(crate) fn send(request: RequestBuilder) -> Result<Response> {
         } else if diagnostic.contains("certificate") {
             anyhow::anyhow!("TLS証明書を検証できません。OSの証明書ストアや WORKSPACE_CA_BUNDLE を確認してください")
         } else if error.is_timeout() {
-            anyhow::anyhow!("通信がタイムアウトしました。接続先と社内プロキシの設定を確認してください")
+            anyhow::Error::new(RetryableTransport("通信がタイムアウトしました。接続先と社内プロキシの設定を確認してください"))
+        } else if error.is_connect() || error.is_body() || error.is_request() {
+            anyhow::Error::new(RetryableTransport("通信に失敗しました。接続先と社内プロキシの設定を確認してください"))
         } else {
             anyhow::anyhow!("通信に失敗しました。接続先と社内プロキシの設定を確認してください")
         }

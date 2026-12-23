@@ -91,7 +91,7 @@ function add(method:Method,path:string,summary:string,options:Options={}){
       {headers:{'Set-Cookie':{schema:str}}}:{}),
   };
   const parameters=[...Array.from(path.matchAll(/\{(\w+)\}/g),([,name])=>
-    ({name,in:'path',required:true,schema:name==='version'?range(1,2147483646):id})),...params];
+    ({name,in:'path',required:true,schema:name==='version'?range(1,2147483646):name==='index'?range(0,4768):id})),...params];
   (paths[path]??={})[method]={
     operationId:method+path.replace(/[^a-zA-Z0-9]+/g,'_').replace(/_$/,''),
     summary,security:Object.keys(security).length?[security]:[],
@@ -142,6 +142,14 @@ add('post',note+'/revisions/{version}','Restore a note revision',{input:object({
 add('get',note+'/attachments','List note attachments',{output:array(attachment),errors:[404]});
 add('post',note+'/attachments','Upload an attachment (up to 5 GB)',{input:binary,rawInput:true,
   params:[query('filename',str,true),query('path',str)],output:object({id,filename:str,relative_path:str,mime:str,size_bytes:int,url:str}),status:201,errors:[400,404,413,423]});
+const uploadPath=note+'/attachment-uploads/{uploadId}';
+const uploadedAttachment=object({id,filename:str,relative_path:str,mime:str,size_bytes:int,url:str});
+const uploadState=object({id,size_bytes:int,chunk_bytes:int,concurrency:int,received:array(object({part_index:int,digest:str})),complete:bool,attachment:uploadedAttachment},['id','size_bytes','chunk_bytes','concurrency','received','complete']);
+add('post',uploadPath,'Initialize or resume attachment upload',{input:object({filename:str,relative_path:str,size_bytes:range(0,5_000_000_000)},['filename','size_bytes']),output:uploadState,errors:[404,409,423,429]});
+add('get',uploadPath,'Read attachment upload status',{output:uploadState,errors:[404,423]});
+add('put',uploadPath+'/{index}','Store an attachment transport chunk',{input:binary,rawInput:true,params:[query('sha256',str,true)],errors:[400,404,409,413,415,423,429]});
+add('post',uploadPath+'/complete','Finalize attachment upload',{output:uploadedAttachment,errors:[404,409,423]});
+add('delete',uploadPath,'Cancel incomplete attachment upload',{errors:[404,409,423]});
 add('delete',note+'/attachments/{attachmentId}','Delete a note attachment',{errors:[404]});
 add('get','/api/attachments/{id}','Download a note attachment',{rawOutput:true,params:[query('download',{type:'integer',enum:[1]})],errors:[404]});
 for(const resource of [note,'/api/attachments/{id}']){

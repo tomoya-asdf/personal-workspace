@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import type { Attachment, NoteRevision, TrashedNote } from '../shared/models.js';
 import { body, fail, json, type RequestContext } from './http.ts';
 import { chunkBytes, maxAttachmentBytes, readChunk, storeChunk } from './attachment-storage.ts';
+import { attachmentUploads } from './attachment-uploads.ts';
 import { isLocked, noteAccess, requireUnlocked, visibleNote } from './record-locks.ts';
 import { now } from './security.ts';
 import { integer, text } from './validation.ts';
@@ -97,6 +98,8 @@ async function downloadAttachment({db,req,res,url}:RequestContext,id:string){
 }
 
 export async function notes(context:RequestContext){
+  const uploaded=await attachmentUploads(context,attachmentMime);
+  if(uploaded!==undefined)return uploaded;
   const {db,req,res,p,m}=context;
   if(p==='/api/notes/trash'&&m==='GET'){
     const rows=await db.all<TrashedNote & {password_hash:string|null}>('SELECT * FROM notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,id');

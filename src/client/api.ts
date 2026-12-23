@@ -1,3 +1,5 @@
+import { uploadAttachment } from './attachment-upload.js';
+
 export class ApiError extends Error {
   readonly status:number;
 
@@ -31,6 +33,7 @@ export async function api<T=unknown>(path:string,method='GET',data?:object):Prom
 }
 
 export async function upload<T>(path:string,file:File,progress?:(loaded:number)=>void):Promise<T> {
+  if(/^\/notes\/[a-f0-9-]+\/attachments(?:\?|$)/.test(path))return uploadAttachment<T>(path,file,progress);
   return new Promise((resolve,reject)=>{
     const request=new XMLHttpRequest();
     request.open('POST','/api'+path);

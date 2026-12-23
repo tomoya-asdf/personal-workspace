@@ -1,0 +1,1259 @@
+diff --git a/.env.example b/.env.example
+index dc77c292a1e30616141f946eec5e2969ece87b82..78f6c60b02b5c543a30b504b9f33f3a09d01991c 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,6 +8,10 @@ APP_PORT=8080
+ COOKIE_SECURE=false
+ # Set the HTTPS origin of the reverse proxy in production (no path).
+ APP_ORIGIN=
++# Resumable attachment transfer (MiB, requests, decimal GB).
++UPLOAD_CHUNK_MIB=10
++UPLOAD_CONCURRENCY=2
++UPLOAD_MAX_PENDING_GB=10
+ BACKUP_INTERVAL_HOURS=24
+ BACKUP_RETENTION=7
+ # Optional off-server copies. Enable explicitly and mount the rclone config read-only.
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5c39cf08f5eab0aeafd8f9ce85094eddeb3be179..7f1134f0ee539245b1831ac433b4b69d49339c32 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,11 @@
+ # Changelog
+ 
++## 0.4.0
++
++- 添付の再開可能なチャンクアップロード、Webの進捗・一時停止・再開・中止、CLIの分割送信を追加。
++- 既存の暗号化保存形式を維持し、未完了アップロードの24時間失効と受信整合性検証を追加。
++- [設定と運用手順](docs/attachment-uploads.md)。
++
+ ## 0.3.2
+ 
+ - リリース監査で撤回されたserde関連クレートを1.0.230に更新。0.3.1の機能を含む配布版。
+diff --git a/README.md b/README.md
+index e925af1b332dfe54dcfa922bb6f086f0d6760d96..986ee72ff9288b571f224e75d3be7652d5472523 100644
+--- a/README.md
++++ b/README.md
+@@ -65,6 +65,10 @@ workspace timer
+ 
+ 更新前に DB をバックアップしてください。外部バックアップは既定でオフです。[更新・バックアップ・復元](docs/migration.md)
+ 
++### 添付アップロード（Cloudflare / Nginx）
++
++WebとCLIは分割送信に対応します。[再開・容量・プロキシ設定](docs/attachment-uploads.md) を参照してください。
++
+ ### VPS で Web Push を有効にする
+ 
+ 1. HTTPS で公開し、`APP_ORIGIN` に公開オリジンを指定します。
+diff --git a/cli/Cargo.lock b/cli/Cargo.lock
+index bbfb76770af88f60a15f2009b02c9f167fcc2e54..769e47a126822a864e102e01e60a5f252d72d704 100644
+--- a/cli/Cargo.lock
++++ b/cli/Cargo.lock
+@@ -1985,7 +1985,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "workspace-cli"
+-version = "0.3.2"
++version = "0.4.0"
+ dependencies = [
+  "anyhow",
+  "chrono",
+diff --git a/cli/Cargo.toml b/cli/Cargo.toml
+index 2df8b08ac80b7a1e3b064e1e46d26fb4b0896ffc..95ee186ecf6337ea5b2c05cb0942c37bca81d3e8 100644
+--- a/cli/Cargo.toml
++++ b/cli/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "workspace-cli"
+-version = "0.3.2"
++version = "0.4.0"
+ license = "MIT"
+ publish = false
+ edition = "2021"
+diff --git a/cli/README.md b/cli/README.md
+index 467892d0e2d6bde03fc2a9fcd0521b88b1a0a965..97342cb13dacd3d1fc56eadd89c025da00502551 100644
+--- a/cli/README.md
++++ b/cli/README.md
+@@ -27,6 +27,8 @@
+ 
+ メニューの「目標」から目標の作成・編集と関連プロジェクトへの移動ができます。接続先の変更とログアウトもメニューで行います。全コマンドは `workspace --help`。
+ 
++ノートの添付は0.4.0以降のサーバーと同じチャンクAPIを使い、5 GBまでのファイルを分割送信します。通信失敗時は同じチャンクを最大3回再送します。CLI終了後の途中再開には対応していません。[添付アップロード](https://github.com/tomoya-asdf/personal-workspace/blob/main/docs/attachment-uploads.md)
++
+ ## 社内ネットワーク
+ 
+ OS の CA、Windows・macOS の手動プロキシ、`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` に対応します。
+diff --git a/cli/src/main.rs b/cli/src/main.rs
+index f5a4acc52c1e11011f7ffc40197758736b7c40e3..5361911f6deca774063cfa076bceaf27adc57a63 100644
+--- a/cli/src/main.rs
++++ b/cli/src/main.rs
+@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone
+ use clap::{Parser, Subcommand};
+ use dialoguer::{theme::ColorfulTheme, Password};
+ use reqwest::{
+-    blocking::{Body, Client, Response},
++    blocking::{Client, Response},
+     cookie::{CookieStore, Jar},
+     Method, Url,
+ };
+@@ -11,7 +11,7 @@ use serde_json::{json, Value};
+ use std::{
+     collections::BTreeSet,
+     env, fs,
+-    io::{self, Write},
++    io::{self, Read, Write},
+     path::{Path, PathBuf},
+     process::Command,
+     sync::{Arc, Mutex},
+@@ -226,21 +226,104 @@ impl Api {
+             .file_name()
+             .and_then(|s| s.to_str())
+             .ok_or_else(|| anyhow!("無効なファイル名"))?;
+-        let file = fs::File::open(path)?;
++        let mut file = fs::File::open(path)?;
+         let metadata = file.metadata()?;
+         if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT {
+             bail!("添付は5 GB以下の通常ファイルを指定してください");
+         }
+-        let mut url = self.endpoint(&format!("notes/{nid}/attachments"))?;
+-        url.query_pairs_mut()
+-            .append_pair("filename", filename)
+-            .append_pair("path", relative_path);
+-        let request = self
+-            .request(Method::POST, url)
+-            .header("Content-Type", "application/octet-stream")
+-            .timeout(Wait::from_secs(2 * 60 * 60))
+-            .body(Body::sized(file, metadata.len()));
+-        Self::decode(network::send(request)?)
++        // The existing ring dependency provides random IDs and SHA-256.
++        use ring::rand::SecureRandom;
++        fn hex(bytes: &[u8]) -> String {
++            bytes
++                .iter()
++                .map(|b| format!("{b:02x}"))
++                .collect::<Vec<_>>()
++                .join("")
++        }
++        fn retry<T>(mut send: impl FnMut() -> Result<T>) -> Result<T> {
++            for attempt in 0..4 {
++                match send() {
++                    Ok(value) => return Ok(value),
++                    Err(error) => {
++                        let transient = error.downcast_ref::<ApiStatus>().map_or_else(
++                            || {
++                                error.is::<network::RetryableTransport>()
++                                    || error.chain().any(|e| {
++                                        e.downcast_ref::<reqwest::Error>().is_some_and(|r| {
++                                            r.is_timeout() || r.is_connect() || r.is_body() || r.is_request() || r.is_decode()
++                                        })
++                                    })
++                            },
++                            |s| s.0.is_server_error() || matches!(s.0.as_u16(), 408 | 429),
++                        );
++                        if attempt == 3 || !transient {
++                            return Err(error);
++                        }
++                        std::thread::sleep(Wait::from_millis(500 * (1 << attempt)));
++                    }
++                }
++            }
++            unreachable!()
++        }
++        let mut random = [0_u8; 16];
++        ring::rand::SystemRandom::new()
++            .fill(&mut random)
++            .map_err(|_| anyhow!("乱数生成に失敗しました"))?;
++        random[6] = (random[6] & 15) | 64;
++        random[8] = (random[8] & 63) | 128;
++        let id = format!(
++            "{}-{}-{}-{}-{}",
++            hex(&random[..4]),
++            hex(&random[4..6]),
++            hex(&random[6..8]),
++            hex(&random[8..10]),
++            hex(&random[10..])
++        );
++        let base = format!("notes/{nid}/attachment-uploads/{id}");
++        let total = metadata.len();
++        let state = retry(|| {
++            self.post(
++                &base,
++                json!({"filename":filename,"relative_path":relative_path,"size_bytes":total}),
++            )
++        })?;
++        let unit = state["chunk_bytes"]
++            .as_u64()
++            .filter(|n| (1_048_576..=33_554_432).contains(n) && n % 1_048_576 == 0)
++            .ok_or_else(|| anyhow!("無効なチャンクサイズ"))?;
++        let mut sent = 0_u64;
++        let mut index = 0_u64;
++        let transfer = (|| -> Result<()> {
++            while sent < total {
++                let size = unit.min(total - sent) as usize;
++                let mut bytes = vec![0_u8; size];
++                file.read_exact(&mut bytes)?;
++                let digest = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
++                let url = self.endpoint(&format!("{base}/{index}?sha256={digest}"))?;
++                retry(|| {
++                    let request = self
++                        .request(Method::PUT, url.clone())
++                        .header("Content-Type", "application/octet-stream")
++                        .timeout(Wait::from_secs(120))
++                        .body(bytes.clone());
++                    Self::decode(network::send(request)?)
++                })?;
++                sent += size as u64;
++                index += 1;
++                eprintln!("添付: {sent}/{total} bytes");
++            }
++            if file.metadata()?.len() != total || file.metadata()?.modified()? != metadata.modified()? {
++                bail!("送信中にファイルが変更されました");
++            }
++            Ok(())
++        })();
++        if let Err(error) = transfer {
++            let _ = self.delete(&base);
++            return Err(error);
++        }
++        // Do not cancel on an ambiguous completion response; the server may have committed.
++        retry(|| self.post(&format!("{base}/complete"), json!({})))
++            .with_context(|| format!("保存結果を添付一覧で確認してください (upload ID: {id})"))
+     }
+ }
+ 
+diff --git a/cli/src/network.rs b/cli/src/network.rs
+index 92b2c5b7de2ad7081cb60da2b333d925c7bd3536..8e2f5418ea7d21a19db4be43493985b25b12b8e9 100644
+--- a/cli/src/network.rs
++++ b/cli/src/network.rs
+@@ -90,6 +90,18 @@ pub(crate) fn client(timeout: Duration) -> Result<ClientBuilder> {
+     Ok(builder)
+ }
+ 
++// Keep the safe user-facing diagnostic while retaining retry classification.
++#[derive(Debug)]
++pub(crate) struct RetryableTransport(&'static str);
++
++impl std::fmt::Display for RetryableTransport {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(self.0)
++    }
++}
++
++impl std::error::Error for RetryableTransport {}
++
+ pub(crate) fn send(request: RequestBuilder) -> Result<Response> {
+     let response = request.send().map_err(|error| {
+         let mut cause = std::error::Error::source(&error);
+@@ -103,7 +115,9 @@ pub(crate) fn send(request: RequestBuilder) -> Result<Response> {
+         } else if diagnostic.contains("certificate") {
+             anyhow::anyhow!("TLS証明書を検証できません。OSの証明書ストアや WORKSPACE_CA_BUNDLE を確認してください")
+         } else if error.is_timeout() {
+-            anyhow::anyhow!("通信がタイムアウトしました。接続先と社内プロキシの設定を確認してください")
++            anyhow::Error::new(RetryableTransport("通信がタイムアウトしました。接続先と社内プロキシの設定を確認してください"))
++        } else if error.is_connect() || error.is_body() || error.is_request() {
++            anyhow::Error::new(RetryableTransport("通信に失敗しました。接続先と社内プロキシの設定を確認してください"))
+         } else {
+             anyhow::anyhow!("通信に失敗しました。接続先と社内プロキシの設定を確認してください")
+         }
+diff --git a/compose.yaml b/compose.yaml
+index c51fc224c5da15ee2b648208c656856e4beef1dc..1e68ee28dea5de51c1e61dc1181eab61ef397813 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -14,6 +14,9 @@ services:
+       STORAGE_ENCRYPTION_KEY: ${STORAGE_ENCRYPTION_KEY:-}
+       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+       APP_ORIGIN: ${APP_ORIGIN:-}
++      UPLOAD_CHUNK_MIB: ${UPLOAD_CHUNK_MIB:-10}
++      UPLOAD_CONCURRENCY: ${UPLOAD_CONCURRENCY:-2}
++      UPLOAD_MAX_PENDING_GB: ${UPLOAD_MAX_PENDING_GB:-10}
+       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+diff --git a/docs/attachment-uploads.md b/docs/attachment-uploads.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8cd1283bbdb80525810e50d2b7cd05071dc2f07
+--- /dev/null
++++ b/docs/attachment-uploads.md
+@@ -0,0 +1,53 @@
++# 再開可能な添付アップロード
++
++Web/CLI は新APIを使用し、旧POST APIも互換用に残します。最大は1ファイル5,000,000,000 bytes。通信単位は既定10 MiB、保存単位は従来の1 MiB。各受信チャンクのSHA-256を照合し、既存の暗号化保存関数で保存します。受信記録と暗号化データは同一DBトランザクションで確定します。最終処理は受信番号とDB保存番号を検証して公開するため、巨大な結合ファイルを作りません。DB破損時のAES-GCM検証は従来通りダウンロード時にも実行されます。
++
++- Webは既定2並列、最大3回の追加リトライ。ファイル単位で処理し、既存のフォルダ相対パスを保持します。
++- 一時停止・通信障害後は再開ボタンを利用。ページを閉じた場合は同じブラウザで同じファイルを再選択してください。受信済み部分のSHA-256を比較します。ブラウザストレージを消した場合は再開情報が失われます。iOS等でバックグラウンド転送は保証しません。
++- CLIはメモリに1チャンクずつ読み込み、逐次送信と最大3回の追加リトライを実施します。CLIのプロセス終了後の再開操作は未対応です。失敗時はサーバー側の有効期限で清掃されます。
++- 新APIの未完了データは最終チャンク受領から24時間で失効し、定期処理（15分間隔）で物理削除されます。完了済みファイルは削除しません。旧APIは従来の3時間。キャンセル時は未確定データを削除します。通信が切れた状態でのキャンセルは再接続または期限切れで処理されます。
++- 現行は単一管理者モデルのため、アップロードID単独で認証せず、既存の管理者認証・ノートロックを毎回適用します。再ログイン後にもノートを解除すれば再開できます。
++- 未完了の予約容量は既定10 GB、同時に最大32セッション。確定済みファイルの総容量制限ではありません。DB、WAL、バックアップ用の空き容量は別途確保してください。
++
++## 設定
++
++`.env`（Composeでも反映）:
++
++```dotenv
++UPLOAD_CHUNK_MIB=10
++UPLOAD_CONCURRENCY=2
++UPLOAD_MAX_PENDING_GB=10
++```
++
++チャンクサイズ1〜32 MiB、並列数1〜4、予約容量5〜100 GB。変更前に保留中のアップロードを完了させてください。既存セッションには開始時のチャンクサイズが保持されます。
++
++## Nginx / Cloudflare
++
++Cloudflareのプロキシは有効のままで運用できます。既存のHTTPS serverブロックの `location /` に以下を適用する例（既存の proxy_pass・認証・ヘッダー設定は保持）。最大チャンクを32 MiBに設定する場合は下記40mを維持してください。旧CLIの巨大単一リクエストまで許可する設定ではありません。
++
++```nginx
++client_max_body_size 40m;
++client_body_timeout 120s;
++proxy_http_version 1.1;
++proxy_request_buffering off;
++proxy_send_timeout 120s;
++proxy_read_timeout 120s;
++```
++
++`sudo nginx -t && sudo systemctl reload nginx`。Cloudflareのゾーン側Maximum Upload Sizeがチャンクより大きいこと、APIへのキャッシュ強制ルールがないことも確認してください。Cloudflare自身のタイムアウトはNginx設定では変更できません。低速回線ではチャンクを小さくしてください。
++
++更新前にDBと暗号鍵をバックアップし、`docker compose up -d --build --wait` でアプリを更新します。マイグレーション11を適用します。古い版は新しいマイグレーション番号を認識しないため、ロールバックは更新前DBの復元が必要です。バックアップ後の変更は失われる可能性があります。
++
++## API
++
++`/api/notes/{id}/attachment-uploads/{uploadId}`（クライアント生成UUID）:
++
++- POST: `{filename, relative_path, size_bytes}` で開始・再取得。`{id,size_bytes,chunk_bytes,concurrency,received:[{part_index,digest}],complete,attachment?}` を返す。
++- GET: 同じ状態を取得。
++- PUT `/{index}?sha256=...`: 0始まりの番号。application/octet-stream。長さとハッシュが一致する再送は冪等。
++- POST `/complete`: 欠損がないとき保存確定。旧アップロードと同じ添付レスポンス。
++- DELETE: 未完了データの中止。確定済みの場合は409。
++
++## 検証
++
++`node --experimental-strip-types --test scripts/attachment-uploads.test.mjs` でSQLiteを使った受信・暗号化復元・異常系を検証。任意の重い試験は `UPLOAD_TEST_LARGE=1 node --experimental-strip-types --test scripts/attachment-uploads.test.mjs`。本番前に `npm ci`, `npm run build`, `npm test`, `npm run lint`, `npm run typecheck`, `cargo test --manifest-path cli/Cargo.toml --locked` を実行してください。実際のCloudflare/Nginx/PostgreSQL経由、PC/iOS/Androidでのファイル選択・フォルダ・一時停止・再開・通信切断、5GBの非圧縮データと既存添付の回帰試験は別途確認が必要です。
+diff --git a/docs/database.md b/docs/database.md
+index 180c8434af6bf1ddf10950cd0fc385a9e734a3ac..32c203af368da6157d45d5df6b4cf119f9912c9e 100644
+--- a/docs/database.md
++++ b/docs/database.md
+@@ -23,6 +23,8 @@ erDiagram
+   NOTES ||--o{ NOTE_REVISIONS : snapshots
+   NOTES ||--o{ ATTACHMENTS : contains
+   ATTACHMENTS ||--o{ ATTACHMENT_CHUNKS : stores
++  ATTACHMENTS ||--o| ATTACHMENT_UPLOADS : stages
++  ATTACHMENT_UPLOADS ||--o{ ATTACHMENT_UPLOAD_PARTS : acknowledges
+   EVENTS ||--o{ CALENDAR_REMINDERS : schedules
+ ```
+ 
+@@ -45,5 +47,6 @@ erDiagram
+ | 8 | タイマー音設定 |
+ | 9 | MCP設定・認証情報・監査ログ |
+ | 10 | 添付暗号化・分割保存、パスワードロック、カレンダー通知 |
++| 11 | 添付の再開可能な受信セッションとSHA-256受信記録 |
+ 
+ 移行は起動時にDBロック下で実行し、`schema_migrations` に記録します。失敗時はロールバックします。バージョン5への移行では進行中のサイクル設定を引き継ぎます。
+diff --git a/package-lock.json b/package-lock.json
+index 965c0f54ebeca96cea0178861b8e05fc8b61f691..19006668c12e6d014479d1c20189a99cfd0bbca0 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "personal-workspace",
+-  "version": "0.3.2",
++  "version": "0.4.0",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "personal-workspace",
+-      "version": "0.3.2",
++      "version": "0.4.0",
+       "license": "MIT",
+       "dependencies": {
+         "@block65/webcrypto-web-push": "2.0.0",
+diff --git a/package.json b/package.json
+index e9461f0d0ba12ce54d354b89fd8a6e81d49c743b..a32ac12e8662471847457eb560a759cc0efc8149 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "personal-workspace",
+-  "version": "0.3.2",
++  "version": "0.4.0",
+   "license": "MIT",
+   "private": true,
+   "type": "module",
+diff --git a/public/assets/api.js b/public/assets/api.js
+index c2a26e58bf169c6b7c4bdc1d0b54130ce304329a..b4d3c5fb2eb31b78cba6008d1d20e16d39ee7f2b 100644
+--- a/public/assets/api.js
++++ b/public/assets/api.js
+@@ -1,3 +1,4 @@
++import { uploadAttachment } from './attachment-upload.js';
+ export class ApiError extends Error {
+     status;
+     constructor(status, message) {
+@@ -26,6 +27,8 @@ export async function api(path, method = 'GET', data) {
+     return responseJson(response);
+ }
+ export async function upload(path, file, progress) {
++    if (/^\/notes\/[a-f0-9-]+\/attachments(?:\?|$)/.test(path))
++        return uploadAttachment(path, file, progress);
+     return new Promise((resolve, reject) => {
+         const request = new XMLHttpRequest();
+         request.open('POST', '/api' + path);
+diff --git a/public/assets/attachment-upload.js b/public/assets/attachment-upload.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..16b9f2f8039ded39d4e7d05e4bdc9a2e6594bd7f
+--- /dev/null
++++ b/public/assets/attachment-upload.js
+@@ -0,0 +1,277 @@
++class UploadError extends Error {
++    status;
++    constructor(status, message) { super(message); this.status = status; }
++}
++const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
++const retryable = (e) => !(e instanceof UploadError) || e.status === 408 || e.status === 429 || e.status >= 500;
++async function retry(work, stopped) {
++    for (let attempt = 0;; attempt++) {
++        if (stopped())
++            throw Error('アップロードを停止しました');
++        try {
++            return await work();
++        }
++        catch (e) {
++            if (stopped() || attempt === 3 || !retryable(e))
++                throw e;
++            await sleep(500 * 2 ** attempt);
++        }
++    }
++}
++async function request(path, method, data) {
++    const res = await fetch('/api' + path, { method, headers: { 'X-Workspace': '1', 'Content-Type': 'application/json' }, body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(90_000) });
++    const result = await res.json().catch(() => null);
++    if (!res.ok)
++        throw new UploadError(res.status, result?.error ?? `HTTP ${res.status}`);
++    if (result === null)
++        throw Error('サーバーの応答が無効です');
++    return result;
++}
++const hex = (data) => Array.from(new Uint8Array(data), v => v.toString(16).padStart(2, '0')).join('');
++const format = (n) => `${(n / 1024 / 1024).toFixed(1)} MiB`;
++let queue = Promise.resolve();
++export function uploadAttachment(path, file, progress) {
++    const work = queue.then(() => runUpload(path, file, progress));
++    queue = work.then(() => { }, () => { });
++    return work;
++}
++async function runUpload(path, file, progress) {
++    if (file.size > 5_000_000_000)
++        throw Error('添付は5 GBまでです');
++    if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID)
++        throw Error('添付にはHTTPSまたはlocalhostが必要です');
++    const url = new URL('/api' + path, location.origin);
++    const filename = url.searchParams.get('filename') ?? file.name;
++    const relative_path = url.searchParams.get('path') ?? '';
++    const key = 'workspace-upload:' + JSON.stringify([url.pathname, filename, relative_path, file.size, file.lastModified]);
++    const readId = () => { try {
++        return localStorage.getItem(key);
++    }
++    catch {
++        return null;
++    } };
++    const saveId = (id) => { try {
++        if (id)
++            localStorage.setItem(key, id);
++        else
++            localStorage.removeItem(key);
++    }
++    catch { /* current page can still resume */ } };
++    let id = readId() ?? crypto.randomUUID();
++    saveId(id);
++    const base = () => url.pathname.slice(4).replace(/\/attachments$/, '/attachment-uploads/') + id;
++    const dialog = document.createElement('dialog');
++    dialog.style.cssText = 'max-width:min(92vw,420px);width:420px;padding:1rem;box-sizing:border-box;overflow-wrap:anywhere;color:inherit;background:Canvas;border:1px solid GrayText;border-radius:12px';
++    const heading = document.createElement('strong');
++    heading.textContent = filename;
++    const bar = document.createElement('progress');
++    bar.max = Math.max(file.size, 1);
++    bar.value = 0;
++    bar.style.width = '100%';
++    const stats = document.createElement('p');
++    stats.setAttribute('aria-live', 'polite');
++    const message = document.createElement('p');
++    message.setAttribute('role', 'status');
++    const controls = document.createElement('div');
++    controls.style.cssText = 'display:flex;flex-wrap:wrap;gap:.5rem';
++    const toggle = document.createElement('button');
++    toggle.type = 'button';
++    toggle.textContent = '一時停止';
++    const cancel = document.createElement('button');
++    cancel.type = 'button';
++    cancel.textContent = 'キャンセル';
++    const restart = document.createElement('button');
++    restart.type = 'button';
++    restart.textContent = '最初から';
++    restart.hidden = true;
++    const close = document.createElement('button');
++    close.type = 'button';
++    close.textContent = '閉じる（後で再開）';
++    close.hidden = true;
++    controls.append(toggle, cancel, restart, close);
++    dialog.append(heading, bar, stats, message, controls);
++    document.body.append(dialog);
++    dialog.showModal();
++    const active = new Set();
++    let paused = false, cancelled = false, detached = false, reset = false, finalizing = false;
++    let confirmed = 0, initial = 0, start = performance.now();
++    const pending = new Map();
++    function render() {
++        const sent = Math.min(file.size, confirmed + [...pending.values()].reduce((a, b) => a + b, 0));
++        bar.value = sent;
++        progress?.(sent);
++        const speed = Math.max(0, (sent - initial) / Math.max(1, (performance.now() - start) / 1000));
++        const seconds = speed > 0 ? Math.ceil((file.size - sent) / speed) : null;
++        stats.textContent = `${format(sent)} / ${format(file.size)} ・ ${format(speed)}/s ・ 残り ${seconds === null ? '計算中' : seconds + '秒'}`;
++    }
++    const abort = () => { for (const x of active)
++        x.abort(); };
++    let wake = () => { };
++    const signal = () => wake();
++    toggle.onclick = () => { paused = !paused; toggle.textContent = paused ? '再開' : '一時停止'; if (paused) {
++        abort();
++        message.textContent = '一時停止中';
++    } signal(); };
++    cancel.onclick = () => { if (!finalizing) {
++        cancelled = true;
++        abort();
++        signal();
++    } };
++    restart.onclick = () => { reset = true; paused = false; signal(); };
++    close.onclick = () => { detached = true; abort(); signal(); };
++    dialog.addEventListener('cancel', e => { e.preventDefault(); if (!finalizing) {
++        paused = true;
++        toggle.textContent = '再開';
++        abort();
++        signal();
++    } });
++    const stopped = () => paused || cancelled || detached || reset;
++    const wait = () => new Promise(resolve => { wake = resolve; });
++    const onOnline = () => { if (paused)
++        message.textContent = '接続が回復しました。再開を押してください。'; };
++    window.addEventListener('online', onOnline);
++    function put(index, digest, blob) {
++        return new Promise((resolve, reject) => {
++            const x = new XMLHttpRequest();
++            active.add(x);
++            const done = () => { active.delete(x); pending.delete(index); render(); };
++            x.open('PUT', '/api' + base() + '/' + index + '?sha256=' + digest);
++            x.timeout = 120_000;
++            x.responseType = 'json';
++            x.setRequestHeader('X-Workspace', '1');
++            x.setRequestHeader('Content-Type', 'application/octet-stream');
++            x.upload.onprogress = e => { pending.set(index, e.loaded); render(); };
++            x.onload = () => { done(); if (x.status >= 200 && x.status < 300)
++                resolve();
++            else
++                reject(new UploadError(x.status, x.response?.error ?? `HTTP ${x.status}`)); };
++            x.onerror = x.ontimeout = () => { done(); reject(Error('通信が切断されました')); };
++            x.onabort = () => { done(); reject(Error('送信を中断しました')); };
++            x.send(blob);
++        });
++    }
++    async function transfer() {
++        const s = await retry(() => request(base(), 'POST', { filename, relative_path, size_bytes: file.size }), stopped);
++        if (s.size_bytes !== file.size || !Number.isInteger(s.chunk_bytes) || s.chunk_bytes < 1048576 || s.chunk_bytes > 32 * 1048576 || !Number.isInteger(s.concurrency) || s.concurrency < 1 || s.concurrency > 4)
++            throw Error('サーバーのアップロード設定が無効です');
++        const count = Math.ceil(file.size / s.chunk_bytes), receipts = new Map(s.received.map(r => [r.part_index, r.digest]));
++        if (receipts.size !== s.received.length || [...receipts.keys()].some(i => !Number.isInteger(i) || i < 0 || i >= count))
++            throw Error('受信済み情報が無効です');
++        confirmed = 0;
++        pending.clear();
++        // Re-selected files must match every acknowledged part, not just name/size/mtime.
++        message.textContent = '受信済みデータを確認中';
++        for (const [i, digest] of receipts) {
++            if (stopped())
++                throw Error('停止しました');
++            const blob = file.slice(i * s.chunk_bytes, (i + 1) * s.chunk_bytes);
++            if (hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())) !== digest)
++                throw new UploadError(409, '以前のファイルと内容が一致しません。最初からやり直してください');
++            confirmed += blob.size;
++        }
++        initial = confirmed;
++        start = performance.now();
++        render();
++        if (s.complete) {
++            if (receipts.size !== count || !s.attachment)
++                throw Error('保存済み情報が無効です');
++            return s.attachment;
++        }
++        message.textContent = 'アップロード中';
++        let next = 0, failed = false;
++        const worker = async () => {
++            try {
++                while (!stopped() && !failed) {
++                    const i = next++;
++                    if (i >= count)
++                        return;
++                    if (receipts.has(i))
++                        continue;
++                    const blob = file.slice(i * s.chunk_bytes, (i + 1) * s.chunk_bytes);
++                    const digest = hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
++                    if (failed)
++                        return;
++                    await retry(() => put(i, digest, blob), () => stopped() || failed);
++                    confirmed += blob.size;
++                    render();
++                }
++            }
++            catch (e) {
++                failed = true;
++                abort();
++                throw e;
++            }
++        };
++        const results = await Promise.allSettled(Array.from({ length: s.concurrency }, worker));
++        const failure = results.find(r => r.status === 'rejected');
++        if (failure?.status === 'rejected')
++            throw failure.reason;
++        if (stopped())
++            throw Error('停止しました');
++        finalizing = true;
++        toggle.disabled = cancel.disabled = true;
++        message.textContent = '整合性確認・保存中';
++        try {
++            return await retry(() => request(base() + '/complete', 'POST', {}), () => false);
++        }
++        finally {
++            finalizing = false;
++            toggle.disabled = cancel.disabled = false;
++        }
++    }
++    try {
++        while (true) {
++            if (detached)
++                throw Error('アップロードを保留しました。同じファイルを選択すると再開できます');
++            if (cancelled || reset) {
++                try {
++                    await retry(() => request(base(), 'DELETE'), () => false);
++                }
++                catch (e) {
++                    message.textContent = `中止処理に失敗: ${e instanceof Error ? e.message : '通信エラー'}`;
++                    cancelled = reset = false;
++                    paused = true;
++                    toggle.textContent = '再開';
++                    close.hidden = false;
++                    await wait();
++                    continue;
++                }
++                saveId(null);
++                if (cancelled)
++                    throw Error('アップロードをキャンセルしました');
++                id = crypto.randomUUID();
++                saveId(id);
++                reset = false;
++                confirmed = 0;
++            }
++            if (paused) {
++                close.hidden = false;
++                await wait();
++                continue;
++            }
++            restart.hidden = close.hidden = true;
++            toggle.textContent = '一時停止';
++            try {
++                const result = await transfer();
++                saveId(null);
++                progress?.(file.size);
++                return result;
++            }
++            catch (e) {
++                if (cancelled || reset || detached)
++                    continue;
++                paused = true;
++                toggle.textContent = '再開';
++                restart.hidden = false;
++                close.hidden = false;
++                message.textContent = e instanceof Error ? e.message : 'アップロードに失敗しました';
++            }
++        }
++    }
++    finally {
++        window.removeEventListener('online', onOnline);
++        abort();
++        dialog.close();
++        dialog.remove();
++    }
++}
+diff --git a/scripts/api.test.mjs b/scripts/api.test.mjs
+index 0c323bd0aec246ed584a41cde53ed18d866319b7..57c0ee73a70a026e3e11b9b0763be8eba4cc0824 100644
+--- a/scripts/api.test.mjs
++++ b/scripts/api.test.mjs
+@@ -129,6 +129,21 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
+       assert.ok(chunks.every(chunk=>chunk.data.length<2048));
+       assert.ok(chunks.every(chunk=>!Buffer.from(chunk.data).equals(large.subarray(0,chunk.data.length))));
+     }finally{await storage.close();}
++    const uploadId=randomUUID(),uploadPath='/notes/'+protectedId+'/attachment-uploads/'+uploadId;
++    const uploadMeta={filename:'new.bin',relative_path:'folder/new.bin',size_bytes:3};
++    await req(uploadPath,'POST',uploadMeta,'',401);
++    await req(uploadPath,'POST',uploadMeta,admin,403,false);
++    await req(uploadPath,'POST',uploadMeta);
++    await req(uploadPath+'/complete','POST',{},admin,409);
++    const payload=Buffer.from('abc');
++    const part=await fetchFixture(base+'/api'+uploadPath+'/0?sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',{
++      method:'PUT',headers:{cookie:admin,'X-Workspace':'1','Content-Type':'application/octet-stream'},body:payload,
++    });
++    assert.equal(part.status,200);
++    const newFile=(await req(uploadPath+'/complete','POST',{})).j;
++    assert.equal(newFile.relative_path,'folder/new.bin');
++    assert.deepEqual(Buffer.from(await (await fetchFixture(base+newFile.url,{headers:{cookie:admin}})).arrayBuffer()),payload);
++    await req('/notes/'+protectedId+'/attachments/'+newFile.id,'DELETE');
+     await req('/attachments/'+largeFile.id+'/lock','POST',{password:'file-secret'});
+     assert.equal((await fetchFixture(base+largeFile.url,{headers:{cookie:admin}})).status,423);
+     await req('/attachments/'+largeFile.id+'/unlock','POST',{password:'wrong-pass'},admin,401);
+@@ -235,7 +250,7 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
+     await start();
+     const check=await openDb();
+     try{
+-      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8,9,10]);
++      assert.deepEqual((await check.all('SELECT version FROM schema_migrations ORDER BY version')).map(row=>row.version),[1,2,3,4,5,6,7,8,9,10,11]);
+     }finally{await check.close();}
+     assert.equal((await req('/notes/trash')).j[0].deleted_at,trashed.deleted_at);
+     await req(trashPath+'/restore','POST');
+diff --git a/scripts/attachment-uploads.test.mjs b/scripts/attachment-uploads.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..de14bb66cc04831d861c1bd047525d3046f33064
+--- /dev/null
++++ b/scripts/attachment-uploads.test.mjs
+@@ -0,0 +1,118 @@
++import assert from 'node:assert/strict';
++import { createHash, randomUUID } from 'node:crypto';
++import { createServer, request as httpRequest } from 'node:http';
++import { once } from 'node:events';
++import { test } from 'node:test';
++import { openDb } from '../src/database/connection.ts';
++import { addAttachmentUploads } from '../src/database/migrations/011-attachment-uploads.ts';
++import { attachmentUploads, attachmentPartSize, cleanupAttachmentUploads } from '../src/server/attachment-uploads.ts';
++import { chunkBytes, readChunk } from '../src/server/attachment-storage.ts';
++import { HttpError, json } from '../src/server/http.ts';
++
++process.env.DB_DRIVER='sqlite';
++process.env.SQLITE_PATH=':memory:';
++process.env.STORAGE_ENCRYPTION_KEY='1'.repeat(64);
++const sha=data=>createHash('sha256').update(data).digest('hex');
++const note='aa', other='bb';
++async function setup(t){
++  const db=await openDb();
++  await db.run('CREATE TABLE notes (id TEXT PRIMARY KEY, password_hash TEXT, deleted_at TEXT)');
++  await db.run('CREATE TABLE attachments (id TEXT PRIMARY KEY, note_id TEXT REFERENCES notes(id) ON DELETE CASCADE, filename TEXT, relative_path TEXT, mime TEXT, size_bytes BIGINT, created_at TEXT, complete INTEGER)');
++  await db.run('CREATE TABLE attachment_chunks (attachment_id TEXT REFERENCES attachments(id) ON DELETE CASCADE,chunk_index INTEGER,data BLOB,PRIMARY KEY(attachment_id,chunk_index))');
++  await addAttachmentUploads(db);
++  await db.run('INSERT INTO notes (id) VALUES (?),(?)',[note,other]);
++  const server=createServer(async(req,res)=>{
++    const url=new URL(req.url,'http://localhost');
++    try{await attachmentUploads({db,req,res,url,p:url.pathname,m:req.method},()=> 'application/octet-stream');}
++    catch(e){json(res,{error:e.message},e instanceof HttpError?e.status:500);}
++  });
++  server.listen(0,'127.0.0.1');await once(server,'listening');
++  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await db.close();});
++  const root=`http://127.0.0.1:${server.address().port}/api/notes/`;
++  const path=(id,noteId=note)=>`${root}${noteId}/attachment-uploads/${id}`;
++  const call=async(url,method='GET',data)=>{
++    const binary=Buffer.isBuffer(data);
++    const r=await fetch(url,{method,headers:{'Content-Type':binary?'application/octet-stream':'application/json'},body:data===undefined?undefined:binary?data:JSON.stringify(data)});
++    return {status:r.status,data:await r.json()};
++  };
++  const init=(id,size,filename='test.bin',relative_path='folder/test.bin')=>call(path(id),'POST',{filename,relative_path,size_bytes:size});
++  const put=(id,index,data,digest=sha(data))=>call(path(id)+'/'+index+'?sha256='+digest,'PUT',data);
++  return {db,path,call,init,put};
++}
++test('attachment size boundaries',()=>{
++  const size=5_000_000_000,unit=10*chunkBytes;
++  assert.equal(attachmentPartSize(size,unit,476),size-476*unit);
++  assert.throws(()=>attachmentPartSize(size,unit,477));
++  assert.throws(()=>attachmentPartSize(0,unit,0));
++});
++test('out of order, duplicate, corruption, missing, lock, cancel, expiry and empty file',async t=>{
++  const {db,path,call,init,put}=await setup(t),id=randomUUID();
++  const probe=randomUUID(),config=await init(probe,0);
++  const unit=config.data.chunk_bytes;await call(path(probe),'DELETE');
++  const started=await init(id,unit+7);assert.equal(started.status,200);
++  const first=Buffer.alloc(unit,12),last=Buffer.alloc(7,34);
++  assert.equal((await put(id,1,last)).status,200);
++  assert.equal((await put(id,1,last)).status,200);
++  assert.equal((await put(id,1,Buffer.alloc(7,99))).status,409);
++  assert.equal((await put(id,0,first,'0'.repeat(64))).status,400);
++  assert.equal((await put(id,0,Buffer.alloc(2))).status,400);
++  assert.equal((await call(path(id)+'/complete','POST',{})).status,409);
++  assert.equal((await call(path(id,other))).status,404);
++  assert.equal((await db.all('SELECT id FROM attachments WHERE complete=1')).length,0);
++  await db.run('UPDATE notes SET password_hash=? WHERE id=?',['locked',note]);
++  assert.equal((await put(id,0,first)).status,423);
++  await db.run('UPDATE notes SET password_hash=NULL WHERE id=?',[note]);
++  assert.deepEqual((await init(id,unit+7)).data.received,[{part_index:1,digest:sha(last)}]);
++  assert.equal((await put(id,0,first)).status,200);
++  const result=await call(path(id)+'/complete','POST',{});assert.equal(result.status,200);assert.equal(result.data.size_bytes,unit+7);
++  assert.deepEqual(await call(path(id)+'/complete','POST',{}),result);
++  assert.equal((await call(path(id),'DELETE')).status,409);
++  const stored=await db.all('SELECT chunk_index,data FROM attachment_chunks WHERE attachment_id=? ORDER BY chunk_index',[id]);
++  for(const row of stored)assert.deepEqual(await readChunk(id,row.chunk_index,row.data),row.chunk_index===unit/chunkBytes?last:first.subarray(0,chunkBytes));
++  const cancelled=randomUUID();assert.equal((await init(cancelled,1)).status,200);await put(cancelled,0,Buffer.from([1]));
++  assert.equal((await call(path(cancelled),'DELETE')).status,200);
++  assert.equal((await db.all('SELECT * FROM attachment_chunks WHERE attachment_id=?',[cancelled])).length,0);
++  const stale=randomUUID();await init(stale,1);await put(stale,0,Buffer.from([2]));
++  await db.run('UPDATE attachment_uploads SET updated_at=?',['2000-01-01T00:00:00.000Z']);
++  await cleanupAttachmentUploads(db);
++  assert.equal((await call(path(stale))).status,404);
++  assert.equal((await db.all('SELECT * FROM attachments WHERE id=?',[id])).length,1);
++  const empty=randomUUID();await init(empty,0);assert.equal((await call(path(empty)+'/complete','POST',{})).data.size_bytes,0);
++  assert.equal((await init(randomUUID(),5_000_000_001)).status,413);
++  const boundary=randomUUID(),b=await init(boundary,5_000_000_000);assert.equal(b.status,200);
++  const idx=Math.ceil(5_000_000_000/b.data.chunk_bytes)-1;
++  assert.equal((await put(boundary,idx,Buffer.alloc(5_000_000_000-idx*b.data.chunk_bytes))).status,200);
++  assert.equal((await call(path(boundary)+'/complete','POST',{})).status,409);
++});
++test('aborted HTTP request leaves no receipt and resumes, parallel chunks',async t=>{
++  const {path,call,init,put}=await setup(t),probe=randomUUID();
++  const config=(await init(probe,0)).data;await call(path(probe),'DELETE');
++  const id=randomUUID(),unit=config.chunk_bytes,block=Buffer.alloc(unit,23),tail=Buffer.from([9]);
++  await init(id,unit+1);
++  await new Promise(resolve=>{
++    const req=httpRequest(path(id)+'/0?sha256='+sha(block),{method:'PUT',headers:{'Content-Type':'application/octet-stream','Content-Length':unit}});
++    req.on('error',()=>resolve());req.on('close',resolve);
++    req.write(block.subarray(0,4096));
++    setTimeout(()=>req.destroy(),40);
++  });
++  assert.deepEqual((await call(path(id))).data.received,[]);
++  await new Promise(resolve=>setTimeout(resolve,50));
++  const results=config.concurrency>1?await Promise.all([put(id,1,tail),put(id,0,block)]):[await put(id,1,tail),await put(id,0,block)];
++  assert.deepEqual(results.map(r=>r.status),[200,200]);
++  assert.equal((await call(path(id)+'/complete','POST',{})).data.size_bytes,unit+1);
++});
++test('large transfer over 100 MB, optional 5 GB',async t=>{
++  const {db,path,call,init,put}=await setup(t),id=randomUUID();
++  const size=process.env.UPLOAD_TEST_LARGE==='1'?5_000_000_000:110_000_001;
++  const s=await init(id,size);assert.equal(s.status,200);
++  const unit=s.data.chunk_bytes;
++  const block=Buffer.alloc(unit,77);
++  for(let i=0;i<Math.ceil(size/unit);i+=2){
++    const indices=[i,i+1].filter(j=>j<Math.ceil(size/unit));
++    for(const j of indices){const r=await put(id,j,block.subarray(0,Math.min(unit,size-j*unit)));assert.equal(r.status,200);}
++    if(i===2)assert.equal((await call(path(id))).data.received.length,indices.at(-1)+1);
++  }
++  assert.equal((await call(path(id)+'/complete','POST',{})).data.size_bytes,size);
++  const [row]=await db.all('SELECT data FROM attachment_chunks WHERE attachment_id=? AND chunk_index=?',[id,Math.ceil(size/chunkBytes)-1]);
++  assert.equal((await readChunk(id,Math.ceil(size/chunkBytes)-1,row.data)).length,(size-1)%chunkBytes+1);
++});
+diff --git a/src/client/api.ts b/src/client/api.ts
+index aa656fcb029175bce6813bc502c5496c2a12890a..5f1a4b5c945ec847395b14a90314f3ec50ec701f 100644
+--- a/src/client/api.ts
++++ b/src/client/api.ts
+@@ -1,3 +1,5 @@
++import { uploadAttachment } from './attachment-upload.js';
++
+ export class ApiError extends Error {
+   readonly status:number;
+ 
+@@ -31,6 +33,7 @@ export async function api<T=unknown>(path:string,method='GET',data?:object):Prom
+ }
+ 
+ export async function upload<T>(path:string,file:File,progress?:(loaded:number)=>void):Promise<T> {
++  if(/^\/notes\/[a-f0-9-]+\/attachments(?:\?|$)/.test(path))return uploadAttachment<T>(path,file,progress);
+   return new Promise((resolve,reject)=>{
+     const request=new XMLHttpRequest();
+     request.open('POST','/api'+path);
+diff --git a/src/client/attachment-upload.ts b/src/client/attachment-upload.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9c13f63f3b1e165d197f709cebcc3ba7f8c260a
+--- /dev/null
++++ b/src/client/attachment-upload.ts
+@@ -0,0 +1,144 @@
++type Receipt={part_index:number;digest:string};
++type State<T>={id:string;size_bytes:number;chunk_bytes:number;concurrency:number;received:Receipt[];complete:boolean;attachment?:T};
++class UploadError extends Error {readonly status:number;constructor(status:number,message:string){super(message);this.status=status;}}
++const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
++const retryable=(e:unknown)=>!(e instanceof UploadError)||e.status===408||e.status===429||e.status>=500;
++async function retry<T>(work:()=>Promise<T>,stopped:()=>boolean){
++  for(let attempt=0;;attempt++){
++    if(stopped())throw Error('アップロードを停止しました');
++    try{return await work();}catch(e){if(stopped()||attempt===3||!retryable(e))throw e;await sleep(500*2**attempt);}
++  }
++}
++async function request<T>(path:string,method:string,data?:object){
++  const res=await fetch('/api'+path,{method,headers:{'X-Workspace':'1','Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(90_000)});
++  const result=await res.json().catch(()=>null);
++  if(!res.ok)throw new UploadError(res.status,result?.error??`HTTP ${res.status}`);
++  if(result===null)throw Error('サーバーの応答が無効です');
++  return result as T;
++}
++const hex=(data:ArrayBuffer)=>Array.from(new Uint8Array(data),v=>v.toString(16).padStart(2,'0')).join('');
++const format=(n:number)=>`${(n/1024/1024).toFixed(1)} MiB`;
++let queue=Promise.resolve();
++export function uploadAttachment<T>(path:string,file:File,progress?:(loaded:number)=>void):Promise<T>{
++  const work=queue.then(()=>runUpload<T>(path,file,progress));
++  queue=work.then(()=>{},()=>{});
++  return work;
++}
++async function runUpload<T>(path:string,file:File,progress?:(loaded:number)=>void):Promise<T>{
++  if(file.size>5_000_000_000)throw Error('添付は5 GBまでです');
++  if(!globalThis.crypto?.subtle||!globalThis.crypto.randomUUID)throw Error('添付にはHTTPSまたはlocalhostが必要です');
++  const url=new URL('/api'+path,location.origin);
++  const filename=url.searchParams.get('filename')??file.name;
++  const relative_path=url.searchParams.get('path')??'';
++  const key='workspace-upload:'+JSON.stringify([url.pathname,filename,relative_path,file.size,file.lastModified]);
++  const readId=()=>{try{return localStorage.getItem(key);}catch{return null;}};
++  const saveId=(id:string|null)=>{try{if(id)localStorage.setItem(key,id);else localStorage.removeItem(key);}catch{/* current page can still resume */}};
++  let id=readId()??crypto.randomUUID();
++  saveId(id);
++  const base=()=>url.pathname.slice(4).replace(/\/attachments$/,'/attachment-uploads/')+id;
++  const dialog=document.createElement('dialog');
++  dialog.style.cssText='max-width:min(92vw,420px);width:420px;padding:1rem;box-sizing:border-box;overflow-wrap:anywhere;color:inherit;background:Canvas;border:1px solid GrayText;border-radius:12px';
++  const heading=document.createElement('strong');heading.textContent=filename;
++  const bar=document.createElement('progress');bar.max=Math.max(file.size,1);bar.value=0;bar.style.width='100%';
++  const stats=document.createElement('p');stats.setAttribute('aria-live','polite');
++  const message=document.createElement('p');message.setAttribute('role','status');
++  const controls=document.createElement('div');controls.style.cssText='display:flex;flex-wrap:wrap;gap:.5rem';
++  const toggle=document.createElement('button');toggle.type='button';toggle.textContent='一時停止';
++  const cancel=document.createElement('button');cancel.type='button';cancel.textContent='キャンセル';
++  const restart=document.createElement('button');restart.type='button';restart.textContent='最初から';restart.hidden=true;
++  const close=document.createElement('button');close.type='button';close.textContent='閉じる（後で再開）';close.hidden=true;
++  controls.append(toggle,cancel,restart,close);dialog.append(heading,bar,stats,message,controls);document.body.append(dialog);dialog.showModal();
++  const active=new Set<XMLHttpRequest>();
++  let paused=false,cancelled=false,detached=false,reset=false,finalizing=false;
++  let confirmed=0,initial=0,start=performance.now();
++  const pending=new Map<number,number>();
++  function render(){
++    const sent=Math.min(file.size,confirmed+[...pending.values()].reduce((a,b)=>a+b,0));
++    bar.value=sent;progress?.(sent);
++    const speed=Math.max(0,(sent-initial)/Math.max(1,(performance.now()-start)/1000));
++    const seconds=speed>0?Math.ceil((file.size-sent)/speed):null;
++    stats.textContent=`${format(sent)} / ${format(file.size)} ・ ${format(speed)}/s ・ 残り ${seconds===null?'計算中':seconds+'秒'}`;
++  }
++  const abort=()=>{for(const x of active)x.abort();};
++  let wake:()=>void=()=>{};
++  const signal=()=>wake();
++  toggle.onclick=()=>{paused=!paused;toggle.textContent=paused?'再開':'一時停止';if(paused){abort();message.textContent='一時停止中';}signal();};
++  cancel.onclick=()=>{if(!finalizing){cancelled=true;abort();signal();}};
++  restart.onclick=()=>{reset=true;paused=false;signal();};
++  close.onclick=()=>{detached=true;abort();signal();};
++  dialog.addEventListener('cancel',e=>{e.preventDefault();if(!finalizing){paused=true;toggle.textContent='再開';abort();signal();}});
++  const stopped=()=>paused||cancelled||detached||reset;
++  const wait=()=>new Promise<void>(resolve=>{wake=resolve;});
++  const onOnline=()=>{if(paused)message.textContent='接続が回復しました。再開を押してください。';};
++  window.addEventListener('online',onOnline);
++  function put(index:number,digest:string,blob:Blob){
++    return new Promise<void>((resolve,reject)=>{
++      const x=new XMLHttpRequest();active.add(x);
++      const done=()=>{active.delete(x);pending.delete(index);render();};
++      x.open('PUT','/api'+base()+'/'+index+'?sha256='+digest);x.timeout=120_000;x.responseType='json';
++      x.setRequestHeader('X-Workspace','1');x.setRequestHeader('Content-Type','application/octet-stream');
++      x.upload.onprogress=e=>{pending.set(index,e.loaded);render();};
++      x.onload=()=>{done();if(x.status>=200&&x.status<300)resolve();else reject(new UploadError(x.status,x.response?.error??`HTTP ${x.status}`));};
++      x.onerror=x.ontimeout=()=>{done();reject(Error('通信が切断されました'));};
++      x.onabort=()=>{done();reject(Error('送信を中断しました'));};
++      x.send(blob);
++    });
++  }
++  async function transfer():Promise<T>{
++    const s=await retry(()=>request<State<T>>(base(),'POST',{filename,relative_path,size_bytes:file.size}),stopped);
++    if(s.size_bytes!==file.size||!Number.isInteger(s.chunk_bytes)||s.chunk_bytes<1048576||s.chunk_bytes>32*1048576||!Number.isInteger(s.concurrency)||s.concurrency<1||s.concurrency>4)throw Error('サーバーのアップロード設定が無効です');
++    const count=Math.ceil(file.size/s.chunk_bytes),receipts=new Map(s.received.map(r=>[r.part_index,r.digest]));
++    if(receipts.size!==s.received.length||[...receipts.keys()].some(i=>!Number.isInteger(i)||i<0||i>=count))throw Error('受信済み情報が無効です');
++    confirmed=0;pending.clear();
++    // Re-selected files must match every acknowledged part, not just name/size/mtime.
++    message.textContent='受信済みデータを確認中';
++    for(const [i,digest] of receipts){
++      if(stopped())throw Error('停止しました');
++      const blob=file.slice(i*s.chunk_bytes,(i+1)*s.chunk_bytes);
++      if(hex(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))!==digest)throw new UploadError(409,'以前のファイルと内容が一致しません。最初からやり直してください');
++      confirmed+=blob.size;
++    }
++    initial=confirmed;start=performance.now();render();
++    if(s.complete){if(receipts.size!==count||!s.attachment)throw Error('保存済み情報が無効です');return s.attachment;}
++    message.textContent='アップロード中';
++    let next=0,failed=false;
++    const worker=async()=>{
++      try{
++        while(!stopped()&&!failed){
++          const i=next++;if(i>=count)return;if(receipts.has(i))continue;
++          const blob=file.slice(i*s.chunk_bytes,(i+1)*s.chunk_bytes);
++          const digest=hex(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()));
++          if(failed)return;
++          await retry(()=>put(i,digest,blob),()=>stopped()||failed);
++          confirmed+=blob.size;render();
++        }
++      }catch(e){failed=true;abort();throw e;}
++    };
++    const results=await Promise.allSettled(Array.from({length:s.concurrency},worker));
++    const failure=results.find(r=>r.status==='rejected');if(failure?.status==='rejected')throw failure.reason;
++    if(stopped())throw Error('停止しました');
++    finalizing=true;toggle.disabled=cancel.disabled=true;message.textContent='整合性確認・保存中';
++    try{return await retry(()=>request<T>(base()+'/complete','POST',{}),()=>false);}
++    finally{finalizing=false;toggle.disabled=cancel.disabled=false;}
++  }
++  try{
++    while(true){
++      if(detached)throw Error('アップロードを保留しました。同じファイルを選択すると再開できます');
++      if(cancelled||reset){
++        try{await retry(()=>request(base(),'DELETE'),()=>false);}
++        catch(e){message.textContent=`中止処理に失敗: ${e instanceof Error?e.message:'通信エラー'}`;cancelled=reset=false;paused=true;toggle.textContent='再開';close.hidden=false;await wait();continue;}
++        saveId(null);
++        if(cancelled)throw Error('アップロードをキャンセルしました');
++        id=crypto.randomUUID();saveId(id);reset=false;confirmed=0;
++      }
++      if(paused){close.hidden=false;await wait();continue;}
++      restart.hidden=close.hidden=true;toggle.textContent='一時停止';
++      try{const result=await transfer();saveId(null);progress?.(file.size);return result;}
++      catch(e){
++        if(cancelled||reset||detached)continue;
++        paused=true;toggle.textContent='再開';restart.hidden=false;close.hidden=false;
++        message.textContent=e instanceof Error?e.message:'アップロードに失敗しました';
++      }
++    }
++  }finally{window.removeEventListener('online',onOnline);abort();dialog.close();dialog.remove();}
++}
+diff --git a/src/database/migrate.ts b/src/database/migrate.ts
+index ff082ed74d47a77e8efe529fdd92ed456c9e3894..128a872d6d51116ecfcf296e8554c13873ff0fbc 100644
+--- a/src/database/migrate.ts
++++ b/src/database/migrate.ts
+@@ -11,6 +11,7 @@ import { addTimerSounds } from './migrations/008-timer-sounds.ts';
+ import { addMcp } from './migrations/009-mcp.ts';
+ import { addStorageAndReminders } from './migrations/010-storage-reminders.ts';
+ 
++import { addAttachmentUploads } from './migrations/011-attachment-uploads.ts';
+ const migrations = [
+   {version:1, name:'initial schema', up:applySchema},
+   {version:2, name:'note trash', up:addNoteTrash},
+@@ -22,6 +23,7 @@ const migrations = [
+   {version:8, name:'shared timer sounds', up:addTimerSounds},
+   {version:9, name:'MCP settings, credentials and call audit', up:addMcp},
+   {version:10, name:'encrypted attachment storage, record locks and calendar reminders', up:addStorageAndReminders},
++  {version:11, name:'resumable attachment uploads', up:addAttachmentUploads},
+ ];
+ 
+ export async function migrate(db:Db) {
+diff --git a/src/database/migrations/011-attachment-uploads.ts b/src/database/migrations/011-attachment-uploads.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..89bd9561b5058787daf00269817299b7ff8b3461
+--- /dev/null
++++ b/src/database/migrations/011-attachment-uploads.ts
+@@ -0,0 +1,12 @@
++import type { Queries } from '../connection.ts';
++export async function addAttachmentUploads(db:Queries){
++  await db.run(`CREATE TABLE attachment_uploads (
++    id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
++    expected_bytes BIGINT NOT NULL CHECK(expected_bytes BETWEEN 0 AND 5000000000),
++    transport_bytes INTEGER NOT NULL, updated_at TEXT NOT NULL)`);
++  await db.run(`CREATE TABLE attachment_upload_parts (
++    upload_id TEXT NOT NULL REFERENCES attachment_uploads(id) ON DELETE CASCADE,
++    part_index INTEGER NOT NULL, digest TEXT NOT NULL,
++    PRIMARY KEY (upload_id,part_index))`);
++  await db.run('CREATE INDEX attachment_upload_expiry ON attachment_uploads(updated_at)');
++}
+diff --git a/src/server.ts b/src/server.ts
+index 83e3cc43ff3e389befaa3edc6b68100815102a74..ba535311451ebe55ee3da483d12d35b32abc43eb 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -6,6 +6,7 @@ import { dispatchNotifications, loadPushConfig } from './server/notifications.ts
+ import { requestHandler } from './server/router.ts';
+ import { startTaskSeries } from './server/task-series.ts';
+ import { advanceTimer } from './server/timer.ts';
++import { cleanupAttachmentUploads } from './server/attachment-uploads.ts';
+ import { verifyStorageKey } from './server/attachment-storage.ts';
+ import { advanceCalendarReminders } from './server/calendar-reminders.ts';
+ 
+@@ -26,7 +27,7 @@ const stopTaskSeries=startTaskSeries(db);
+ const stopTimer=runPeriodically('Timer',1000,()=>db.transaction(tx=>advanceTimer(tx)));
+ const stopPush=push?runPeriodically('Web Push',2000,()=>dispatchNotifications(db,push)):undefined;
+ const stopCalendar=push?runPeriodically('Calendar reminders',15_000,()=>db.transaction(tx=>advanceCalendarReminders(tx))):undefined;
+-const stopUploads=runPeriodically('Incomplete uploads',60*60*1000,()=>db.run('DELETE FROM attachments WHERE complete=0 AND created_at<?',[new Date(Date.now()-3*60*60*1000).toISOString()]));
++const stopUploads=runPeriodically('Incomplete uploads',15*60*1000,()=>cleanupAttachmentUploads(db));
+ 
+ function runPeriodically(label:string,interval:number,work:()=>Promise<unknown>) {
+   let pending:Promise<unknown>|undefined;
+diff --git a/src/server/attachment-uploads.ts b/src/server/attachment-uploads.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5d8679f6356f3a8f3040cef61afd0bb42f644db
+--- /dev/null
++++ b/src/server/attachment-uploads.ts
+@@ -0,0 +1,137 @@
++import { createHash } from 'node:crypto';
++import type { Db, Queries } from '../database/connection.ts';
++import { chunkBytes, maxAttachmentBytes, storeChunk } from './attachment-storage.ts';
++import { body, fail, json, readBody, type RequestContext } from './http.ts';
++import { noteAccess } from './record-locks.ts';
++
++const ttl=24*60*60*1000;
++const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
++const sha=/^[a-f0-9]{64}$/;
++function setting(name:string,def:number,min:number,max:number){
++  const n=Number(process.env[name]??def);
++  if(!Number.isInteger(n)||n<min||n>max)throw Error('Invalid '+name);
++  return n;
++}
++const transportBytes=setting('UPLOAD_CHUNK_MIB',10,1,32)*chunkBytes;
++const concurrency=setting('UPLOAD_CONCURRENCY',2,1,4);
++const pendingLimit=setting('UPLOAD_MAX_PENDING_GB',10,5,100)*1_000_000_000;
++const stamp=()=>new Date().toISOString();
++const cutoff=()=>new Date(Date.now()-ttl).toISOString();
++type Session={id:string;note_id:string;filename:string;relative_path:string;mime:string;size_bytes:number|string;complete:number;expected_bytes:number|string;transport_bytes:number;updated_at:string};
++type Receipt={part_index:number;digest:string};
++export function attachmentPartSize(total:number,unit:number,index:number){
++  if(!Number.isSafeInteger(index)||index<0||index>=Math.ceil(total/unit))fail(400,'チャンク番号が無効です');
++  return Math.min(unit,total-index*unit);
++}
++function filenameValue(v:unknown,max:number,empty=false){
++  if(typeof v!=='string'||v.length>max||(!empty&&!v.trim()))fail(400,'ファイル名またはパスが無効です');
++  return v;
++}
++function validName(name:string){return !!name&&name!=='.'&&name!=='..'&&!/[\x00-\x1f\x7f/\\]/.test(name);}
++async function session(tx:Queries,note:string,id:string){
++  return (await tx.all<Session>(`SELECT a.id,a.note_id,a.filename,a.relative_path,a.mime,a.size_bytes,a.complete,u.expected_bytes,u.transport_bytes,u.updated_at
++    FROM attachment_uploads u JOIN attachments a ON a.id=u.id WHERE a.note_id=? AND u.id=?`,[note,id]))[0];
++}
++async function requireSession(tx:Queries,note:string,id:string,req:RequestContext['req']){
++  await noteAccess(tx,note,req);
++  const s=await session(tx,note,id);
++  if(!s||s.updated_at<cutoff())fail(404,'アップロードが存在しないか、有効期限が切れました');
++  return s;
++}
++function attachment(s:Session){return {id:s.id,filename:s.filename,relative_path:s.relative_path,mime:s.mime,size_bytes:Number(s.expected_bytes),url:'/api/attachments/'+s.id};}
++async function state(tx:Queries,s:Session){
++  const received=await tx.all<Receipt>('SELECT part_index,digest FROM attachment_upload_parts WHERE upload_id=? ORDER BY part_index',[s.id]);
++  return {id:s.id,size_bytes:Number(s.expected_bytes),chunk_bytes:s.transport_bytes,concurrency,received,complete:!!s.complete,...(s.complete?{attachment:attachment(s)}:{})};
++}
++export async function cleanupAttachmentUploads(db:Db){
++  await db.transaction(async tx=>{
++    const expired=cutoff();
++    await tx.run('DELETE FROM attachments WHERE complete=0 AND id IN (SELECT id FROM attachment_uploads WHERE updated_at<?)',[expired]);
++    await tx.run('DELETE FROM attachment_uploads WHERE updated_at<?',[expired]);
++    // Retain the old API's three-hour cleanup without touching resumable uploads.
++    await tx.run('DELETE FROM attachments WHERE complete=0 AND created_at<? AND id NOT IN (SELECT id FROM attachment_uploads)',[new Date(Date.now()-3*60*60*1000).toISOString()]);
++  });
++}
++let inFlight=0;
++export async function attachmentUploads(context:RequestContext,detectMime:(data:Buffer)=>string){
++  const {db,req,res,p,m,url}=context;
++  const match=p.match(/^\/api\/notes\/([a-f0-9-]+)\/attachment-uploads\/([a-f0-9-]+)(?:\/(complete|\d+))?$/);
++  if(!match)return;
++  const [,note,id,action]=match;
++  if(!uuid.test(id))fail(400,'アップロードIDが無効です');
++  if(m==='POST'&&!action){
++    const b=await body(req);
++    const filename=filenameValue(b.filename,255),relativePath=filenameValue(b.relative_path??'',2048,true);
++    if(!validName(filename)||relativePath&&(!relativePath.split('/').every(validName)||relativePath.split('/').at(-1)!==filename))fail(400,'ファイル名またはパスが無効です');
++    const size=b.size_bytes;
++    if(typeof size!=='number'||!Number.isSafeInteger(size)||size<0)fail(400,'ファイルサイズが無効です');
++    if(size>maxAttachmentBytes)fail(413,'添付は5 GBまでです');
++    return json(res,await db.transaction(async tx=>{
++      await noteAccess(tx,note,req);
++      const existing=await session(tx,note,id);
++      if(existing){
++        if(existing.filename!==filename||existing.relative_path!==relativePath||Number(existing.expected_bytes)!==size)fail(409,'アップロード情報が一致しません');
++        if(existing.updated_at<cutoff())fail(404,'アップロードの有効期限が切れました');
++        return state(tx,existing);
++      }
++      if((await tx.all('SELECT id FROM attachments WHERE id=?',[id])).length)fail(409,'アップロードIDは使用済みです');
++      const [pending]=await tx.all<{reserved:string|number;count:string|number}>('SELECT COALESCE(SUM(u.expected_bytes),0) AS reserved,COUNT(*) AS count FROM attachment_uploads u JOIN attachments a ON a.id=u.id WHERE a.complete=0');
++      if(Number(pending.count)>=32||Number(pending.reserved)+size>pendingLimit)fail(429,'未完了の添付容量が上限に達しました。不要なアップロードを中止してください');
++      const time=stamp();
++      await tx.run('INSERT INTO attachments (id,note_id,filename,relative_path,mime,size_bytes,created_at,complete) VALUES (?,?,?,?,?,?,?,0)',[id,note,filename,relativePath,'application/octet-stream',0,time]);
++      await tx.run('INSERT INTO attachment_uploads (id,expected_bytes,transport_bytes,updated_at) VALUES (?,?,?,?)',[id,size,transportBytes,time]);
++      return state(tx,(await session(tx,note,id))!);
++    }));
++  }
++  if(m==='GET'&&!action)return json(res,await db.transaction(async tx=>state(tx,await requireSession(tx,note,id,req))));
++  if(m==='DELETE'&&!action){
++    await db.transaction(async tx=>{
++      await noteAccess(tx,note,req);
++      const s=await session(tx,note,id);
++      if(s?.complete)fail(409,'保存済みの添付は通常の削除操作を使用してください');
++      if(s)await tx.run('DELETE FROM attachments WHERE id=? AND complete=0',[id]);
++    });
++    return json(res,{ok:true});
++  }
++  if(m==='PUT'&&action&&action!=='complete'){
++    const index=Number(action),digest=url.searchParams.get('sha256')??'';
++    if(!sha.test(digest))fail(400,'SHA-256が無効です');
++    if(req.headers['content-type']?.split(';')[0].trim().toLowerCase()!=='application/octet-stream')fail(415,'バイナリデータが必要です');
++    const s=await requireSession(db,note,id,req);
++    const size=attachmentPartSize(Number(s.expected_bytes),s.transport_bytes,index);
++    if(inFlight>=concurrency)fail(429,'同時送信数が上限に達しました');
++    inFlight++;
++    try{
++      const data=await readBody(req,size,'チャンクの容量が上限を超えています');
++      if(data.length!==size||createHash('sha256').update(data).digest('hex')!==digest)fail(400,'チャンクの長さまたはSHA-256が一致しません');
++      await db.transaction(async tx=>{
++        const current=await requireSession(tx,note,id,req);
++        const [old]=await tx.all<Receipt>('SELECT part_index,digest FROM attachment_upload_parts WHERE upload_id=? AND part_index=?',[id,index]);
++        if(old){if(old.digest!==digest)fail(409,'同じチャンク番号に異なるデータがあります');return;}
++        if(current.complete)fail(409,'すでに保存済みです');
++        // All encrypted subchunks and the receipt commit atomically.
++        const first=index*current.transport_bytes/chunkBytes;
++        for(let offset=0;offset<data.length;offset+=chunkBytes)await storeChunk(tx,id,first+offset/chunkBytes,data.subarray(offset,offset+chunkBytes));
++        await tx.run('INSERT INTO attachment_upload_parts (upload_id,part_index,digest) VALUES (?,?,?)',[id,index,digest]);
++        if(index===0)await tx.run('UPDATE attachments SET mime=? WHERE id=?',[detectMime(data),id]);
++        await tx.run('UPDATE attachment_uploads SET updated_at=? WHERE id=?',[stamp(),id]);
++      });
++      return json(res,{ok:true});
++    }finally{inFlight--;}
++  }
++  if(m==='POST'&&action==='complete'){
++    return json(res,await db.transaction(async tx=>{
++      const s=await requireSession(tx,note,id,req);
++      if(s.complete)return attachment(s);
++      const size=Number(s.expected_bytes),count=Math.ceil(size/s.transport_bytes);
++      const parts=await tx.all<Receipt>('SELECT part_index,digest FROM attachment_upload_parts WHERE upload_id=? ORDER BY part_index',[id]);
++      if(parts.length!==count||parts.some((part,i)=>part.part_index!==i||!sha.test(part.digest)))fail(409,'未受信または不正なチャンクがあります');
++      const [stored]=await tx.all<{count:number|string;min:number|null;max:number|null}>('SELECT COUNT(*) AS count,MIN(chunk_index) AS min,MAX(chunk_index) AS max FROM attachment_chunks WHERE attachment_id=?',[id]);
++      const expected=Math.ceil(size/chunkBytes);
++      if(Number(stored.count)!==expected||(expected>0&&(Number(stored.min)!==0||Number(stored.max)!==expected-1)))fail(409,'保存チャンクの整合性が確認できません');
++      await tx.run('UPDATE attachments SET size_bytes=?,complete=1 WHERE id=? AND complete=0',[size,id]);
++      await tx.run('UPDATE attachment_uploads SET updated_at=? WHERE id=?',[stamp(),id]);
++      return attachment(s);
++    }));
++  }
++}
+diff --git a/src/server/notes.ts b/src/server/notes.ts
+index f84ca1bc3544aafd9fb0ebd0180591b208a614a6..45e3b62341e4ad28af0c9143d1e0bb7c4d8d2912 100644
+--- a/src/server/notes.ts
++++ b/src/server/notes.ts
+@@ -3,6 +3,7 @@ import { once } from 'node:events';
+ import type { Attachment, NoteRevision, TrashedNote } from '../shared/models.js';
+ import { body, fail, json, type RequestContext } from './http.ts';
+ import { chunkBytes, maxAttachmentBytes, readChunk, storeChunk } from './attachment-storage.ts';
++import { attachmentUploads } from './attachment-uploads.ts';
+ import { isLocked, noteAccess, requireUnlocked, visibleNote } from './record-locks.ts';
+ import { now } from './security.ts';
+ import { integer, text } from './validation.ts';
+@@ -97,6 +98,8 @@ async function downloadAttachment({db,req,res,url}:RequestContext,id:string){
+ }
+ 
+ export async function notes(context:RequestContext){
++  const uploaded=await attachmentUploads(context,attachmentMime);
++  if(uploaded!==undefined)return uploaded;
+   const {db,req,res,p,m}=context;
+   if(p==='/api/notes/trash'&&m==='GET'){
+     const rows=await db.all<TrashedNote & {password_hash:string|null}>('SELECT * FROM notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,id');
+diff --git a/src/server/openapi.ts b/src/server/openapi.ts
+index a9fc0d51b2fa76b9ec8169ad7f0702dbeae44f67..daf86aec368a5515d59386179bf2780e6ca91453 100644
+--- a/src/server/openapi.ts
++++ b/src/server/openapi.ts
+@@ -91,7 +91,7 @@ function add(method:Method,path:string,summary:string,options:Options={}){
+       {headers:{'Set-Cookie':{schema:str}}}:{}),
+   };
+   const parameters=[...Array.from(path.matchAll(/\{(\w+)\}/g),([,name])=>
+-    ({name,in:'path',required:true,schema:name==='version'?range(1,2147483646):id})),...params];
++    ({name,in:'path',required:true,schema:name==='version'?range(1,2147483646):name==='index'?range(0,4768):id})),...params];
+   (paths[path]??={})[method]={
+     operationId:method+path.replace(/[^a-zA-Z0-9]+/g,'_').replace(/_$/,''),
+     summary,security:Object.keys(security).length?[security]:[],
+@@ -142,6 +142,14 @@ add('post',note+'/revisions/{version}','Restore a note revision',{input:object({
+ add('get',note+'/attachments','List note attachments',{output:array(attachment),errors:[404]});
+ add('post',note+'/attachments','Upload an attachment (up to 5 GB)',{input:binary,rawInput:true,
+   params:[query('filename',str,true),query('path',str)],output:object({id,filename:str,relative_path:str,mime:str,size_bytes:int,url:str}),status:201,errors:[400,404,413,423]});
++const uploadPath=note+'/attachment-uploads/{uploadId}';
++const uploadedAttachment=object({id,filename:str,relative_path:str,mime:str,size_bytes:int,url:str});
++const uploadState=object({id,size_bytes:int,chunk_bytes:int,concurrency:int,received:array(object({part_index:int,digest:str})),complete:bool,attachment:uploadedAttachment},['id','size_bytes','chunk_bytes','concurrency','received','complete']);
++add('post',uploadPath,'Initialize or resume attachment upload',{input:object({filename:str,relative_path:str,size_bytes:range(0,5_000_000_000)},['filename','size_bytes']),output:uploadState,errors:[404,409,423,429]});
++add('get',uploadPath,'Read attachment upload status',{output:uploadState,errors:[404,423]});
++add('put',uploadPath+'/{index}','Store an attachment transport chunk',{input:binary,rawInput:true,params:[query('sha256',str,true)],errors:[400,404,409,413,415,423,429]});
++add('post',uploadPath+'/complete','Finalize attachment upload',{output:uploadedAttachment,errors:[404,409,423]});
++add('delete',uploadPath,'Cancel incomplete attachment upload',{errors:[404,409,423]});
+ add('delete',note+'/attachments/{attachmentId}','Delete a note attachment',{errors:[404]});
+ add('get','/api/attachments/{id}','Download a note attachment',{rawOutput:true,params:[query('download',{type:'integer',enum:[1]})],errors:[404]});
+ for(const resource of [note,'/api/attachments/{id}']){
