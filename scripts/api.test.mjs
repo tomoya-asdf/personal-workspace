@@ -79,8 +79,14 @@ test('CRUD, validation, timer, kiosk access, persistence and exports',async()=>{
     assert.equal(legacyNote.content,'旧版本文');
     assert.equal(legacyNote.version,1);
     assert.equal(await (await fetchFixture(base+'/api/attachments/abcdef02',{headers:{cookie:admin}})).text(),'old');
-    assert.equal((await fetchFixture(base+'/assets/notes/locks.js')).status,200);
-    assert.equal((await fetchFixture(base+'/assets/notes/scroll-sync.js')).status,200);
+    // A missing module in the static file allowlist prevents the whole app from starting.
+    for(const file of await readdir('public/assets',{recursive:true})){
+      const path=file.replaceAll('\\','/');
+      if(!path.endsWith('.js')||path.startsWith('vendor/'))continue;
+      const response=await fetchFixture(base+'/assets/'+path,{method:'HEAD'});
+      assert.equal(response.status,200,path);
+      assert.match(response.headers.get('content-type')??'',/^text\/javascript\b/,path);
+    }
     await req('/notes/abcdef01','DELETE');
     assert.deepEqual((await req('/notes/trash')).j.map(note=>note.id),['abcdef01']);
     await req('/notes/abcdef01/trash','DELETE');
