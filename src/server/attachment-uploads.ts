@@ -12,7 +12,7 @@ function setting(name:string,def:number,min:number,max:number){
   if(!Number.isInteger(n)||n<min||n>max)throw Error('Invalid '+name);
   return n;
 }
-const transportBytes=setting('UPLOAD_CHUNK_MIB',10,1,32)*chunkBytes;
+const transportBytes=setting('UPLOAD_CHUNK_MIB',1,1,32)*chunkBytes;
 const concurrency=setting('UPLOAD_CONCURRENCY',2,1,4);
 const pendingLimit=setting('UPLOAD_MAX_PENDING_GB',10,5,100)*1_000_000_000;
 const stamp=()=>new Date().toISOString();
@@ -72,7 +72,13 @@ export async function attachmentUploads(context:RequestContext,detectMime:(data:
       if(existing){
         if(existing.filename!==filename||existing.relative_path!==relativePath||Number(existing.expected_bytes)!==size)fail(409,'アップロード情報が一致しません');
         if(existing.updated_at<cutoff())fail(404,'アップロードの有効期限が切れました');
-        return state(tx,existing);
+        const resumed=await state(tx,existing);
+        // A proxy may have rejected every PUT. Only change boundaries before the first receipt.
+        if(!resumed.complete&&!resumed.received.length&&resumed.chunk_bytes>transportBytes){
+          await tx.run('UPDATE attachment_uploads SET transport_bytes=? WHERE id=?',[transportBytes,id]);
+          resumed.chunk_bytes=transportBytes;
+        }
+        return resumed;
       }
       if((await tx.all('SELECT id FROM attachments WHERE id=?',[id])).length)fail(409,'アップロードIDは使用済みです');
       const [pending]=await tx.all<{reserved:string|number;count:string|number}>('SELECT COALESCE(SUM(u.expected_bytes),0) AS reserved,COUNT(*) AS count FROM attachment_uploads u JOIN attachments a ON a.id=u.id WHERE a.complete=0');
@@ -106,6 +112,7 @@ export async function attachmentUploads(context:RequestContext,detectMime:(data:
       if(data.length!==size||createHash('sha256').update(data).digest('hex')!==digest)fail(400,'チャンクの長さまたはSHA-256が一致しません');
       await db.transaction(async tx=>{
         const current=await requireSession(tx,note,id,req);
+        if(current.transport_bytes!==s.transport_bytes)fail(409,'チャンクサイズが変わりました。再開してください');
         const [old]=await tx.all<Receipt>('SELECT part_index,digest FROM attachment_upload_parts WHERE upload_id=? AND part_index=?',[id,index]);
         if(old){if(old.digest!==digest)fail(409,'同じチャンク番号に異なるデータがあります');return;}
         if(current.complete)fail(409,'すでに保存済みです');

@@ -4,6 +4,38 @@ import { createECDH, randomBytes } from 'node:crypto';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+test('explains a proxy 413 and resumes the same upload in 1 MiB parts',async({page})=>{
+  const headers={'X-Workspace':'1'};
+  await page.request.post('/api/login',{headers,data:{password:'workspace-browser-fixture'}});
+  const title='Proxy upload fixture';
+  const created=await page.request.post('/api/notes',{headers,data:{title,content:''}});
+  const {id}=await created.json();
+  await page.goto('/?view=notes');
+  await page.getByRole('textbox',{name:'検索',exact:true}).fill(title);
+  await page.getByRole('button',{name:'編集',exact:true}).click();
+  let reject=true;
+  const sessions=new Set(),parts=[];
+  await page.route('**/attachment-uploads/**',async route=>{
+    const request=route.request();
+    if(request.method()!=='PUT')return route.continue();
+    const path=new URL(request.url()).pathname;
+    sessions.add(path.split('/').at(-2));
+    if(reject)return route.fulfill({status:413,contentType:'text/html',body:'Payload Too Large'});
+    parts.push(Number(path.split('/').at(-1)));
+    return route.continue();
+  });
+  const buffer=Buffer.alloc(2*1024*1024+7,42);
+  await page.locator('#attachment-input').setInputFiles({name:'proxy.bin',mimeType:'application/octet-stream',buffer});
+  await expect(page.getByText(/HTTP 413.*UPLOAD_CHUNK_MIB/)).toBeVisible();
+  reject=false;
+  await page.getByRole('button',{name:'再開',exact:true}).click();
+  await expect(page.locator('.attachment-row').filter({hasText:'proxy.bin'})).toBeVisible();
+  expect(sessions.size).toBe(1);
+  expect(parts.sort()).toEqual([0,1,2]);
+  const [saved]=await (await page.request.get('/api/notes/'+id+'/attachments')).json();
+  expect(saved.size_bytes).toBe(buffer.length);
+});
+
 test('synchronizes Markdown panes and manages note and file password locks',async({page})=>{
   const headers={'X-Workspace':'1'};
   await page.request.post('/api/login',{headers,data:{password:'workspace-browser-fixture'}});

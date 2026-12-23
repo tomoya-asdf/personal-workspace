@@ -141,10 +141,13 @@ async function runUpload(path, file, progress) {
             x.setRequestHeader('X-Workspace', '1');
             x.setRequestHeader('Content-Type', 'application/octet-stream');
             x.upload.onprogress = e => { pending.set(index, e.loaded); render(); };
-            x.onload = () => { done(); if (x.status >= 200 && x.status < 300)
-                resolve();
-            else
-                reject(new UploadError(x.status, x.response?.error ?? `HTTP ${x.status}`)); };
+            x.onload = () => {
+                done();
+                if (x.status >= 200 && x.status < 300)
+                    return resolve();
+                const fallback = x.status === 413 ? 'HTTP 413：分割したデータが送信上限を超えました。サーバーの UPLOAD_CHUNK_MIB とプロキシの上限を確認してください。' : `HTTP ${x.status}`;
+                reject(new UploadError(x.status, x.response?.error ?? fallback));
+            };
             x.onerror = x.ontimeout = () => { done(); reject(Error('通信が切断されました')); };
             x.onabort = () => { done(); reject(Error('送信を中断しました')); };
             x.send(blob);
@@ -203,7 +206,7 @@ async function runUpload(path, file, progress) {
             }
         };
         const results = await Promise.allSettled(Array.from({ length: s.concurrency }, worker));
-        const failure = results.find(r => r.status === 'rejected');
+        const failure = results.find(r => r.status === 'rejected' && r.reason instanceof UploadError) ?? results.find(r => r.status === 'rejected');
         if (failure?.status === 'rejected')
             throw failure.reason;
         if (stopped())

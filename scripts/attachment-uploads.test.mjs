@@ -45,6 +45,29 @@ test('attachment size boundaries',()=>{
   assert.throws(()=>attachmentPartSize(size,unit,477));
   assert.throws(()=>attachmentPartSize(0,unit,0));
 });
+test('resume an empty legacy upload under a 1 MiB proxy limit without repartitioning received data',async t=>{
+  const {db,path,call,init,put}=await setup(t);
+  const id=randomUUID(),size=2*chunkBytes+7;
+  const unit=Number(process.env.UPLOAD_CHUNK_MIB??1)*chunkBytes;
+  assert.equal((await init(id,size)).data.chunk_bytes,unit);
+  const legacy=10*chunkBytes;
+  await db.run('UPDATE attachment_uploads SET transport_bytes=? WHERE id=?',[legacy,id]);
+  const resumed=await init(id,size);
+  assert.equal(resumed.data.chunk_bytes,Math.min(legacy,unit));
+  for(let offset=0,index=0;offset<size;offset+=resumed.data.chunk_bytes,index++){
+    const data=Buffer.alloc(Math.min(resumed.data.chunk_bytes,size-offset),index);
+    assert.equal((await put(id,index,data)).status,200);
+  }
+  assert.equal((await call(path(id)+'/complete','POST',{})).data.size_bytes,size);
+
+  const partial=randomUUID(),tail=Buffer.alloc(7,42);
+  await init(partial,legacy+tail.length);
+  await db.run('UPDATE attachment_uploads SET transport_bytes=? WHERE id=?',[legacy,partial]);
+  assert.equal((await put(partial,1,tail)).status,200);
+  const preserved=await init(partial,legacy+tail.length);
+  assert.equal(preserved.data.chunk_bytes,legacy);
+  assert.deepEqual(preserved.data.received,[{part_index:1,digest:sha(tail)}]);
+});
 test('out of order, duplicate, corruption, missing, lock, cancel, expiry and empty file',async t=>{
   const {db,path,call,init,put}=await setup(t),id=randomUUID();
   const probe=randomUUID(),config=await init(probe,0);

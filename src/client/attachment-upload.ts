@@ -1,5 +1,5 @@
-type Receipt={part_index:number;digest:string};
-type State<T>={id:string;size_bytes:number;chunk_bytes:number;concurrency:number;received:Receipt[];complete:boolean;attachment?:T};
+export type UploadReceipt={part_index:number;digest:string};
+type State<T>={id:string;size_bytes:number;chunk_bytes:number;concurrency:number;received:UploadReceipt[];complete:boolean;attachment?:T};
 class UploadError extends Error {readonly status:number;constructor(status:number,message:string){super(message);this.status=status;}}
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 const retryable=(e:unknown)=>!(e instanceof UploadError)||e.status===408||e.status===429||e.status>=500;
@@ -78,7 +78,12 @@ async function runUpload<T>(path:string,file:File,progress?:(loaded:number)=>voi
       x.open('PUT','/api'+base()+'/'+index+'?sha256='+digest);x.timeout=120_000;x.responseType='json';
       x.setRequestHeader('X-Workspace','1');x.setRequestHeader('Content-Type','application/octet-stream');
       x.upload.onprogress=e=>{pending.set(index,e.loaded);render();};
-      x.onload=()=>{done();if(x.status>=200&&x.status<300)resolve();else reject(new UploadError(x.status,x.response?.error??`HTTP ${x.status}`));};
+      x.onload=()=>{
+        done();
+        if(x.status>=200&&x.status<300)return resolve();
+        const fallback=x.status===413?'HTTP 413：分割したデータが送信上限を超えました。サーバーの UPLOAD_CHUNK_MIB とプロキシの上限を確認してください。':`HTTP ${x.status}`;
+        reject(new UploadError(x.status,x.response?.error??fallback));
+      };
       x.onerror=x.ontimeout=()=>{done();reject(Error('通信が切断されました'));};
       x.onabort=()=>{done();reject(Error('送信を中断しました'));};
       x.send(blob);
@@ -115,7 +120,8 @@ async function runUpload<T>(path:string,file:File,progress?:(loaded:number)=>voi
       }catch(e){failed=true;abort();throw e;}
     };
     const results=await Promise.allSettled(Array.from({length:s.concurrency},worker));
-    const failure=results.find(r=>r.status==='rejected');if(failure?.status==='rejected')throw failure.reason;
+    const failure=results.find(r=>r.status==='rejected'&&r.reason instanceof UploadError)??results.find(r=>r.status==='rejected');
+    if(failure?.status==='rejected')throw failure.reason;
     if(stopped())throw Error('停止しました');
     finalizing=true;toggle.disabled=cancel.disabled=true;message.textContent='整合性確認・保存中';
     try{return await retry(()=>request<T>(base()+'/complete','POST',{}),()=>false);}
